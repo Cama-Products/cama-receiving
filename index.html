@@ -406,6 +406,18 @@
   tr.dash-row:hover td { background: #F4F7FB; }
   .dash-flag { display: inline-block; padding: 1px 8px; border-radius: 99px; background: #EEF1F6; color: var(--slate); font-size: 12px; font-weight: 600; }
   .prio-badge.sm { min-width: 28px; height: 28px; margin: 0; font-size: 14px; }
+  .part-search { background: #fff; border: 3px solid var(--navy, #1b3a5c); border-radius: 16px; padding: 22px 26px; margin-bottom: 22px; }
+  .part-search label { display: block; font-size: 30px; font-weight: 800; margin-bottom: 10px; }
+  .part-search input { width: 100%; box-sizing: border-box; font-size: 34px; font-weight: 700; padding: 14px 18px; border: 3px solid var(--border); border-radius: 12px; text-transform: uppercase; }
+  .part-search input:focus { outline: none; border-color: var(--navy, #1b3a5c); }
+  .part-hint { font-size: 18px; color: var(--slate); margin: 12px 0 0; }
+  .part-res { margin-top: 14px; padding: 14px 18px; border-radius: 12px; border-left: 10px solid var(--border); background: #f4f6f8; }
+  .part-res.arrived { border-left-color: var(--ok); background: var(--ok-tint); }
+  .part-res.board { border-left-color: #2f6fb5; background: #eaf2fb; }
+  .part-res.none { border-left-color: #c0392b; background: #fdecea; }
+  .part-code { font-size: 20px; font-weight: 800; } .part-alt, .part-desc { font-weight: 500; color: var(--slate); font-size: 16px; }
+  .part-big { font-size: 26px; font-weight: 800; margin-top: 4px; } .part-ship { font-weight: 700; }
+  .part-sub { font-size: 17px; margin-top: 4px; color: var(--slate); }
   .arrived { display: inline-flex; align-items: center; gap: 8px; margin-right: 14px; padding: 7px 12px; border: 2px solid var(--border); border-radius: 10px; font-weight: 700; font-size: 14px; color: var(--slate); background: #fff; cursor: pointer; user-select: none; }
   .arrived input { width: 20px; height: 20px; margin: 0; accent-color: var(--ok); cursor: pointer; }
   .arrived.yes { border-color: var(--ok); color: var(--ok); background: var(--ok-tint); }
@@ -2611,29 +2623,38 @@
   // ============================================================
   const TECOMEC = {
     name: 'Tecomec S.r.l.',
-    detect: t => /Fattura - Invoice/i.test(t) && /Conferma Ordine|Documento di Trasporto/i.test(t),
+    // the name is in the logo (an image) on some invoices, so the layout is recognised too
+    detect: t => ((/Fattura\s*-\s*Invoice/i.test(t) || /TECOMEC S\.r\.l/i.test(t) || /Codice Articolo/i.test(t)) && /Conferma Ordine|Documento di Trasporto/i.test(t)),
     parse(pages, source) {
       const p1 = pages[0], txt = pages.map(p => p.text).join('\n')
       const date = parseDate((p1.text.match(/\b\d{2}\/[A-Za-z]{3}\/\d{4}\b/) || [])[0])
+      // some invoices print numbers the European way (2.605,58), others the English way (2,605.58)
+      const tn = s => { const t = String(s || '').trim(); return /^-?[\d.]*,\d{1,4}$/.test(t) ? euNum(t) : usNum(t) }
+      const isN = s => /^-?[\d.,]+[.,]\d{2,4}$/.test(String(s || '').trim())
       const inv = {
-        supplier: this.name, po: (txt.match(/Customer Ref\.:\s*(\d{4,})/) || [])[1] || '', invoice_no: (p1.text.match(/\bVE\d+\b/) || [])[0] || '',
-        invoice_date: date, due_date: parseDate((txt.match(/(\d{2}\/[A-Za-z]{3}\/\d{4}):\s*[\d.]+,\d{2}/) || [])[1]), currency: 'EUR', invoice_total: null, lines: [], notes: [], source,
+        supplier: this.name, po: '', invoice_no: (p1.text.match(/\bVE\d+\b/) || [])[0] || '',
+        invoice_date: date, due_date: parseDate((txt.match(/(\d{2}\/[A-Za-z]{3}\/\d{4}):\s*[\d.,]+[.,]\d{2}\b/) || [])[1]), currency: 'EUR', invoice_total: null, lines: [], notes: [], source,
       }
       const last = pages.at(-1)
-      const sumLine = pages.flatMap(p => p.lines).find(l => l.items.at(-1)?.str.trim() === 'EUR' && l.items.filter(i => /^[\d.]+,\d{2}$/.test(i.str.trim())).length >= 4)
+      const sumLine = pages.flatMap(p => p.lines).find(l => l.items.at(-1)?.str.trim() === 'EUR' && l.items.filter(i => isN(i.str)).length >= 4)
       let goods = null, charges = 0
-      if (sumLine) { const n = sumLine.items.filter(i => /^[\d.]+,\d{2}$/.test(i.str.trim())).map(i => euNum(i.str)); goods = n[0]; charges = n[2] || 0; inv.invoice_total = n.at(-1) }
+      if (sumLine) { const n = sumLine.items.filter(i => isN(i.str)).map(i => tn(i.str)); goods = n[0]; charges = n[2] || 0; inv.invoice_total = n.at(-1) }
       const COL = colsOf(['code', 80], ['desc', 218], ['unit', 262], ['qty', 322], ['price', 378], ['amt', 416], ['vat', Infinity])
-      let cur = null, inDesc = false
+      let cur = null, inDesc = false, po = ''
+      const pos = []
       for (const page of pages) for (const line of page.lines) {
         const c = cellsOf(line, COL)
-        const qty = euNum(c.qty), price = euNum(c.price), amt = euNum(c.amt)
-        if (c.code && /^Pcs$/i.test(c.unit || '') && qty !== null && price !== null && amt !== null) { cur = addLine(inv, { code: c.code, desc: c.desc || '', qty, price, total: amt }); inDesc = true; continue }
+        const ref = line.text.match(/Customer Ref\.:\s*(\d{4,})/)
+        if (ref) { po = ref[1]; if (!pos.includes(po)) pos.push(po); continue }     // each order confirmation names the customer's PO
+        const qty = tn(c.qty), price = tn(c.price), amt = tn(c.amt)
+        const unitOk = /^Pcs$/i.test(c.unit || '') || /\sPcs$/i.test(c.desc || '')   // the unit sometimes runs into the end of the description
+        if (c.code && unitOk && isN(c.qty) && isN(c.price) && isN(c.amt)) { cur = addLine(inv, { po, code: c.code, desc: (c.desc || '').replace(/\s+Pcs$/i, ''), qty, price, total: amt }); inDesc = true; continue }
         if (!cur || !c.desc || c.code) continue
         if (/^Causale consegna/i.test(c.desc)) { inDesc = false; continue }
         if (/^\d{2}-\d{3,6}$/.test(c.desc.trim())) { if (!cur.our_code) cur.our_code = c.desc.trim(); continue }
         if (inDesc) appendDesc(cur, c.desc)
       }
+      inv.po = pos.join(', ')
       return [verify(inv, { extra: charges, extraLabel: 'charges (packing)' })]
     },
   }
@@ -2732,6 +2753,37 @@
     },
   }
   
+  // ============================================================
+  // Yamabiko Corporation (Japan), Excel version of the invoice (FC_xxxxxxxx.XLS): one row per part, in yen. EORDNO is the PO
+  // for that row (a shipment can cover several POs), PART14 is Yamabiko's part number with the hyphen. There is no invoice
+  // total in the file, so the lines are checked as quantity x price = amount and the sum is given in the notes.
+  // ============================================================
+  const YAMABIKOXLS = {
+    name: 'Yamabiko Corporation', short: 'Yamabiko',
+    detect: grid => { const h = (grid[0] || []).map(c => cellStr(c).toUpperCase()); return ['PLNO', 'INVONO', 'EORDNO', 'PART14', 'QTY', 'PRICE', 'AMOUNT'].every(k => h.includes(k)) },
+    parse(grid, source) {
+      const h = grid[0].map(c => cellStr(c).toUpperCase()), ci = k => h.indexOf(k)
+      const rows = grid.slice(1).filter(r => cellStr(r[ci('PART14')]) !== '' && Number(r[ci('QTY')]) > 0)
+      const ymd = v => { const m = cellStr(v).match(/^(\d{4})(\d{2})(\d{2})$/); return m ? `${m[1]}-${m[2]}-${m[3]}` : parseDate(cellStr(v)) }
+      const out = []
+      const nos = [...new Set(rows.map(r => cellStr(r[ci('INVONO')])))]
+      for (const no of nos) {
+        const mine = rows.filter(r => cellStr(r[ci('INVONO')]) === no)
+        const pos = [...new Set(mine.map(r => cellStr(r[ci('EORDNO')])).filter(Boolean))]
+        const inv = {
+          supplier: this.name, po: pos.join(', '), invoice_no: no, invoice_date: ymd(mine[0][ci('DPDATE')]), due_date: '', currency: 'JPY',
+          invoice_total: null, lines: [], notes: [], source,
+        }
+        for (const r of mine) addLine(inv, { po: cellStr(r[ci('EORDNO')]), code: cellStr(r[ci('PART14')]), desc: cellStr(r[ci('PNAME')]), qty: Number(r[ci('QTY')]), price: Number(r[ci('PRICE')]), total: Number(r[ci('AMOUNT')]) })
+        const sum = inv.lines.reduce((a, l) => a + l.total, 0)
+        inv.notes.push(`This spreadsheet has no invoice total. The ${inv.lines.length} lines add up to ${Math.round(sum).toLocaleString('en-NZ')} yen: check that against the invoice.`)
+        const pl = cellStr(mine[0][ci('PLNO')]); if (pl) inv.notes.push(`Packing list no. ${pl}.`)
+        out.push(verify(inv))
+      }
+      return out
+    },
+  }
+
   // ============================================================
   // Top Engine Parts (Deyu Hong Kong), Excel. "Cama Number" is our code; "Top Engine Parts" is their own number. A discount
   // of 1% is taken off the total at the bottom, not off the lines.
@@ -3282,7 +3334,7 @@
   }
 
   PDF_PROFILES.push(YAMABIKO, GA, BARNEL, ZAMA, ATOM, GARDNER, ITAL, JAKMAX, SDG, TECOMEC, TSB, RBI, BRIGGS, PIX, COX, HTSPDF, PROLUBE, RATIOPARTS, NGK, ATEX, ROTARYEU, STIGA, ATEXSCAN)
-  EXCEL_PROFILES.push(PRORING, TOPENGINE)
+  EXCEL_PROFILES.push(PRORING, TOPENGINE, YAMABIKOXLS)
   
 })()
   // Turn pdf.js text items into pdfplumber-like lines: [{text, x0, y, items:[{str, x, w}]}], with the page size
@@ -6038,6 +6090,31 @@
   // Percent done = lines counted / lines to count (freight lines and back orders are not counted). Refreshes itself every minute.
   // ============================================================
   let dashTimer = null
+  // Part number search at the top of the Dashboard, for staff checking ETAs: finds the part (our code or the supplier's) on any shipment that
+  // has not been completed. Ticked as arrived (or counting started / counted) = "marked as arrived"; otherwise it is on an invoice for a
+  // shipment that has not got here yet = "confirmed on board". Not found = not yet confirmed.
+  const partSearch = { q: '', ships: new Map(), lines: [] }
+  function partResultHtml() {
+    const raw = partSearch.q.trim(), q = normCode(raw)
+    if (!raw) return '<p class="part-hint">Type a part number to see which shipment it is on.</p>'
+    if (q.length < 3) return '<p class="part-hint">Keep typing: at least 3 characters.</p>'
+    const hits = partSearch.lines.filter(l => normCode(l.stock_code).includes(q) || normCode(l.supplier_code).includes(q))
+    if (!hits.length) return `<div class="part-res none"><div class="part-big">${esc(raw.toUpperCase())}: this part is not yet confirmed.</div><div class="part-sub">Please speak to the person responsible for the supplier.</div></div>`
+    const groups = new Map()   // shipment, then part
+    for (const l of hits) { const k = l.shipment_id + '|' + (l.stock_code || l.supplier_code); const g = groups.get(k) || { s: partSearch.ships.get(l.shipment_id), l, qty: 0 }; g.qty += +l.inv_qty; groups.set(k, g) }
+    const rows = [...groups.values()].filter(g => g.s).map(g => {
+      const arrived = arrivedOf(g.s) || g.s.status === 'counted' || partSearch.lines.some(x => x.shipment_id === g.s.id && x.received !== null && x.received !== undefined)
+      return { ...g, arrived }
+    }).sort((a, b) => (a.arrived === b.arrived ? 0 : a.arrived ? -1 : 1) || String(a.l.stock_code).localeCompare(String(b.l.stock_code)))
+    return rows.map(g => `<div class="part-res ${g.arrived ? 'arrived' : 'board'}">
+      <div class="part-code">${esc(g.l.stock_code || g.l.supplier_code)}${g.l.supplier_code && g.l.stock_code && normCode(g.l.supplier_code) !== normCode(g.l.stock_code) ? ` <span class="part-alt">(${esc(g.l.supplier_code)})</span>` : ''} <span class="part-desc">${esc(g.l.description || '')}</span></div>
+      <div class="part-big">${g.arrived ? 'Marked as arrived' : 'Confirmed on board'} <span class="part-ship">on ${esc(shipName(g.s))}</span></div>
+      <div class="part-sub">${g.qty} on this shipment${g.arrived ? (((g.s.summary || {}).arrived_at) ? `, arrived ${esc(fmtWhen(g.s.summary.arrived_at))}` : '') : ''}</div></div>`).join('')
+  }
+  function partSearchHtml() {
+    return `<div class="part-search"><label for="partQ">Where is my part?</label>
+      <input id="partQ" type="search" placeholder="Type a part number" autocomplete="off" value="${esc(partSearch.q)}"><div id="partOut">${partResultHtml()}</div></div>`
+  }
   async function showDashboard() {
     renderSidebar('dashboard')
     setTop('Dashboard', 'Where the shipments are', '<button class="btn ghost" id="dashRefresh" type="button">Refresh</button>')
@@ -6051,11 +6128,13 @@
       shipOptionsCache = { at: Date.now(), rows: all }
       const open = all.filter(s => s.status === 'open')
       const waiting = all.filter(s => s.status === 'counted')
-      const rows = open.length ? await fetchAll((x, y) => supabase.from('shipment_lines').select('shipment_id, received, inv_qty, flags, counted_at').in('shipment_id', open.map(s => s.id)).order('id').range(x, y)) : []
+      const live = [...open, ...waiting]   // open shipments, and counted ones still waiting for reconciliation: both are "on board" or already here
+      const rows = live.length ? await fetchAll((x, y) => supabase.from('shipment_lines').select('shipment_id, received, inv_qty, flags, counted_at, stock_code, supplier_code, description').in('shipment_id', live.map(s => s.id)).order('id').range(x, y)) : []
+      partSearch.ships = new Map(live.map(s => [s.id, s])); partSearch.lines = rows.filter(l => !isFreightFlags(l.flags) && +l.inv_qty > 0)
       const stat = new Map(open.map(s => [s.id, { total: 0, counted: 0, last: '' }]))
       for (const l of rows) {
         if (isFreightFlags(l.flags) || !(+l.inv_qty > 0)) continue
-        const st = stat.get(l.shipment_id); if (!st) continue
+        const st = stat.get(l.shipment_id); if (!st) continue   // (counted shipments are only searched, not listed)
         st.total++
         if (l.received !== null && l.received !== undefined) { st.counted++; if (l.counted_at && l.counted_at > st.last) st.last = l.counted_at }
       }
@@ -6079,6 +6158,7 @@
     const table = (head, body, empty) => body ? `<div class="table-card"><table class="grid dash-table"><thead><tr><th></th><th>Shipment</th>${head}</tr></thead><tbody>${body}</tbody></table></div>` : `<div class="empty-state">${empty}</div>`
     const updated = new Date().toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' })
     content.innerHTML = `
+      ${partSearchHtml()}
       <div class="dash-tiles">
         ${tile('Open shipments', open.length, waiting.length ? `${plural(waiting.length, 'more shipment')} counted, waiting for reconciliation` : '')}
         ${tile('Arrived', open.filter(s => arrivedOf(s) || stat.get(s.id).counted > 0).length, 'ticked as arrived, or counting has started')}
@@ -6102,6 +6182,12 @@
     content.onclick = ev => { const r = ev.target.closest('tr.dash-row'); if (r) location.hash = r.dataset.href.slice(1) }
     content.onkeydown = ev => { if (ev.key === 'Enter' && ev.target.matches('tr.dash-row')) location.hash = ev.target.dataset.href.slice(1) }
     if ($('dashRefresh')) $('dashRefresh').onclick = () => loadDashboard()
+    const pq = $('partQ')
+    if (pq) {
+      pq.oninput = () => { partSearch.q = pq.value; $('partOut').innerHTML = partResultHtml() }
+      if (partSearch.focus) { pq.focus(); pq.setSelectionRange(pq.value.length, pq.value.length) }
+      pq.onfocus = () => { partSearch.focus = true }; pq.onblur = () => { partSearch.focus = false }
+    }
   }
 
   // ============================================================
@@ -7126,7 +7212,7 @@
         if (al.needs_po) return { cls: 'red', label: 'Needs a PO', rank: 0, why: al.reason }
         if (al.snoozed_until && al.snoozed_until >= todayStr()) {
           const tn = trigNotes[s.accno], od = tn && tn.note ? (tn.note.match(/^Ordered (\d{4}-\d{2}-\d{2})/) || [])[1] : ''
-          return od ? { cls: 'green', label: `Ordered ${fmtD(od)}`, rank: 3, why: `Held off until ${fmtD(al.snoozed_until)}` } : { cls: 'green', label: `Snoozed to ${fmtD(al.snoozed_until)}`, rank: 3 }
+          return od ? { cls: 'green', label: `Ordered ${fmtD(od)}`, rank: 3, why: `Held off until ${fmtD(addDays(al.snoozed_until, 1))}` } : { cls: 'green', label: `Snoozed to ${fmtD(al.snoozed_until)}`, rank: 3 }
         }
         if (al.enabled === false) return { cls: 'green', label: 'Alerts off', rank: 3 }
         if (s.lines_order > 0) return { cls: 'amber', label: `${s.lines_order} line${s.lines_order > 1 ? 's' : ''} low, not yet`, rank: 1, why: 'Below the point where a PO is triggered' }
@@ -7287,7 +7373,7 @@
         S = {
           accno, sup: sup || { name: `Supplier #${accno}`, currency: '' }, leads: leads || [], items,
           sortKey: 'qty', sortDir: -1, sortLabel: 'Order qty', lead: null, mainLead: items.length ? mostCommon(items.map(i => i.lead_days)) : (settings.default_lead_days || 90),
-          coverDays: settings.review_days || 30, extraMonths: 0, z: z0,
+          coverDays: settings.review_days || 30, coverManual: false, extraMonths: 0, z: z0,
           adjust: 0, maxMonths: 12, target: 0, fill: false, show: 'order', locked: {}, filled: {}, search: '',
           checks, checkBy: Object.fromEntries(checks.map(c => [c.stock_code, c])), bo: group(boRows), cust: group(custRows), adj, reqs,
           alert: trigRes && trigRes.data ? trigRes.data : null, missing, tab: null, showCovered: false
@@ -7396,9 +7482,21 @@
     const extraReqs = () => S.reqs.filter(r => r.status === 'open' && !reqItem(r) && (r.stock_code || r.description) && Number(r.qty) > 0)
     const qtyOf = it => it.stock_code in S.locked ? S.locked[it.stock_code] : it._sugg + (S.filled[it.stock_code] || 0)
 
+    // Suggested order quantities are rounded: 1 to 2, 3 to 4, 7 to 8, 9 to 10 (the other numbers up to 10 stay as they are), and above 10 to the nearest 5 (11 to 10, 13 to 15).
+    const roundOrderQty = q => q <= 0 ? 0 : q <= 10 ? (q % 2 === 1 && q !== 5 ? q + 1 : q) : Math.round(q / 5) * 5
+    // How long an order should last once it has arrived: MYOB's "months to order" for the supplier, less the lead time (e.g. 5 months to order, 90 day lead time = 60 days).
+    // It follows the lead time (sea or air) until a value is picked by hand in the box.
+    function autoCover() {
+      const mto = Number(S.sup && S.sup.months_to_order)
+      if (!(mto > 0)) return null
+      const lead = Number(S.lead ?? S.mainLead) || 0, raw = Math.round(mto * 30 - lead)
+      return { days: Math.max(raw, 14), mto, lead, short: raw < 14 }
+    }
+    const coverNow = () => { const a = !S.coverManual && autoCover(); return a ? a.days : S.coverDays }
+    const daysLabel = d => d < 30 ? (d === 14 ? '2 weeks' : d + ' days') : d % 30 === 0 ? (d / 30) + ' month' + (d > 30 ? 's' : '') : d + ' days'
     function recalc() {
       const t = todayStr(), adj0 = 1 + (Number(S.adjust) || 0) / 100
-      const after = S.coverDays + S.extraMonths * 30
+      const after = coverNow() + S.extraMonths * 30
       const reqSum = new Map()   // open special requests, added on top of the forecast quantity
       for (const r of S.reqs) { const hit = reqItem(r); if (hit) reqSum.set(hit, (reqSum.get(hit) || 0) + (Number(r.qty) || 0)) }
       for (const it of S.items) {
@@ -7422,6 +7520,8 @@
           const cap = Math.floor((level * S.maxMonths - pos) / pack) * pack
           if (cap < q) q = Math.max(cap, moq, pack)
         }
+        const specialOrder = Number(it.last12) === 0 && Number(it.on_sales_order) > 0   // nothing sold in 12 months but one is on a sales order: a special order, so the quantity is left as it is
+        if (q > 0 && !specialOrder) { q = Math.max(roundOrderQty(q), moq, pack); if (pack > 1) q = Math.ceil(q / pack) * pack }   // tidy order quantities (never below the MOQ, and still whole packs)
         const rq = reqSum.get(it) || 0
         if (rq > 0) q = Math.max(moq, pack, Math.ceil((q + rq) / pack) * pack)
         Object.assign(it, { _nostock: nsWhy, _req: rq, _adjMul: adj / adj0, _fc: fc, _L: L, _level: level, _dts: dts, _status: status, _sugg: q, _moq: moq, _pack: pack, _orderBy: addDays(t, dts - L) })
@@ -7450,7 +7550,9 @@
       const bits = []
       if (Number(it.received_uncosted) > 0) bits.push(`${num(it.received_uncosted)} received, awaiting costing`)
       if (Number(it.position) < 0) bits.push('on back order')
-      if (it._nostock) bits.push(it._nostock)
+      const special = Number(it.last12) === 0 && Number(it.on_sales_order) > 0 && it._sugg > 0
+      if (it._nostock && !special) bits.push(it._nostock)
+      if (special) bits.push('special order: on a sales order, nothing sold in 12 months')
       if (it._status === 'order') bits.push(`runs low ${fmtD(addDays(todayStr(), it._dts))}; ${it._L}d lead time`)
       else if (it._status === 'topup') bits.push(`would need ordering by ${fmtD(it._orderBy)}`)
       if (Number(it.spike_ratio) >= 5 && Number(it.sold_28d) >= 5) bits.push(`<b style="color:var(--err)">selling ${num(it.spike_ratio, 1)}× normal</b>`)
@@ -7486,8 +7588,11 @@
                 ${sea.map(l => chip(l, l.category || (l.mode === 'local' ? 'Local' : 'Sea'))).join('')}${air.map(l => chip(l, 'Air')).join('')}${other.map(l => chip(l, 'Other')).join('')}</div>
               <div class="hint">${S.lead == null ? 'Using each line\'s normal lead time.' : `Using ${S.lead} days for every line.`} <a href="#" id="poSaveLead">Save as supplier default</a></div></div>
             <div class="po-field"><label>Order lasts after it arrives</label>
-              <div class="row"><select id="poCover">${[14, 30, 60, 90, 120, 180].map(d => `<option value="${d}" ${S.coverDays === d ? 'selected' : ''}>${d < 30 ? '2 weeks' : (d / 30) + ' month' + (d > 30 ? 's' : '')}</option>`).join('')}</select></div>
-              <div class="hint">Time until the next order from this supplier.</div></div>
+              <div class="row"><select id="poCover">${(() => { const a = autoCover(), manual = S.coverManual || !a
+                  return (a ? `<option value="auto" ${!manual ? 'selected' : ''}>${esc(daysLabel(a.days))} (from MYOB)</option>` : '') +
+                    [14, 30, 60, 90, 120, 180].map(d => `<option value="${d}" ${manual && S.coverDays === d ? 'selected' : ''}>${daysLabel(d)}</option>`).join('') +
+                    (manual && ![14, 30, 60, 90, 120, 180].includes(S.coverDays) ? `<option value="${S.coverDays}" selected>${daysLabel(S.coverDays)}</option>` : '') })()}</select></div>
+              <div class="hint">${(() => { const a = autoCover(); return a && !S.coverManual ? `From MYOB: ${a.mto % 1 === 0 ? a.mto : num(a.mto, 1)} months to order less the ${a.lead} day lead time${a.short ? ' (the lead time is longer, so 2 weeks is used)' : ''}.` : a ? `Set by hand. MYOB would give ${a.days} days (${a.mto % 1 === 0 ? a.mto : num(a.mto, 1)} months to order less the ${a.lead} day lead time).` : 'Time until the next order from this supplier.' })()}</div></div>
             <div class="po-field"><label>Extra stock</label>
               <div class="row">${[0, 1, 2, 3].map(m => `<button class="btn ghost po-small ${S.extraMonths === m ? 'po-on' : ''}" data-extra="${m}">${m ? '+' + m + ' mo' : 'None'}</button>`).join('')}</div>
               <div class="hint">e.g. while you're filling a container.</div></div>
@@ -7510,6 +7615,9 @@
                 or <input type="number" id="poAlVal" min="0" style="width:80px" value="${S.alert && S.alert.min_value ? S.alert.min_value : ''}" placeholder="${settings.trigger_min_value || 'off'}"> value</div>
               <div class="row" style="margin-top:6px"><button class="btn ghost po-small" id="poAlSave">Save</button>
                 <button class="btn ghost po-small" data-snooze="7">Snooze 7 days</button><button class="btn ghost po-small" data-snooze="0">Clear snooze</button></div>
+              <div class="row" style="margin-top:6px"><label style="font-weight:500">Snooze until</label>
+                <input type="date" id="poSnoozeDate" min="${todayStr()}" value="${S.alert && S.alert.snoozed_until && S.alert.snoozed_until >= todayStr() ? S.alert.snoozed_until : ''}">
+                <button class="btn ghost po-small" id="poSnoozeGo">Snooze</button></div>
               <div class="hint">${S.alert ? (S.alert.needs_po ? `<b style="color:var(--err)">Needs a PO now:</b> ${esc(S.alert.reason)}` : (S.alert.snoozed_until && S.alert.snoozed_until >= todayStr() ? `Snoozed until ${fmtD(S.alert.snoozed_until)}.` : 'Not triggered yet.')) : 'No alert data yet.'}. A PO is also flagged if one line is ${settings.trigger_overdue_days || 14}+ days past its order-by date.</div></div>
           </div>
         </div>
@@ -7524,7 +7632,7 @@
       content.querySelectorAll('[data-lead]').forEach(b => b.onclick = () => { const v = Number(b.dataset.lead); S.lead = S.lead === v ? null : v; drawSupplier() })
       $('poLead').onchange = e => { const v = parseInt(e.target.value, 10); S.lead = isNaN(v) ? null : v; drawSupplier() }
       $('poSaveLead').onclick = async e => { e.preventDefault(); await saveLead() }
-      $('poCover').onchange = e => { S.coverDays = Number(e.target.value); drawSupplier() }
+      $('poCover').onchange = e => { if (e.target.value === 'auto') S.coverManual = false; else { S.coverManual = true; S.coverDays = Number(e.target.value) } drawSupplier() }
       content.querySelectorAll('[data-extra]').forEach(b => b.onclick = () => { S.extraMonths = Number(b.dataset.extra); drawSupplier() })
       content.querySelectorAll('[data-z]').forEach(b => b.onclick = () => { S.z = Number(b.dataset.z); drawSupplier() })
       $('poAdj').onchange = e => { S.adjust = Number(e.target.value) || 0; drawSupplier() }
@@ -7536,6 +7644,7 @@
       $('poClear').onclick = () => { S.locked = {}; drawSupplier() }
       $('poAlSave').onclick = saveAlertRule
       content.querySelectorAll('[data-snooze]').forEach(b => b.onclick = () => snooze(Number(b.dataset.snooze)))
+      $('poSnoozeGo').onclick = () => { const d = $('poSnoozeDate').value; if (!d || d < todayStr()) return note('Pick a date from today onwards to snooze until.'); snoozeTo(d) }
       drawChecks(); drawLines(); drawTotals()
     }
 
@@ -7732,14 +7841,17 @@
       if (error) return note('Not saved: ' + error.message)
       note('Alert rule saved. It takes effect straight away.', true)
     }
-    async function snooze(days) {
+    // Snooze this supplier until a date (inclusive: it is back on the list the day after), or clear it with null.
+    async function snoozeTo(date) {
       const row = { accno: S.accno, enabled: !S.alert || S.alert.enabled !== false, min_lines: S.alert ? S.alert.min_lines : null, min_value: S.alert ? S.alert.min_value : null,
-        snoozed_until: days ? addDays(todayStr(), days) : null, updated_by: me.name, updated_at: new Date().toISOString() }
+        snoozed_until: date || null, note: date ? `Snoozed ${todayStr()}` : '', updated_by: me.name, updated_at: new Date().toISOString() }
       const { error } = await supabase.from('pur_supplier_trigger').upsert(row, { onConflict: 'accno' })
       if (error) return note('Not saved: ' + error.message)
-      S.alert = { ...(S.alert || {}), snoozed_until: row.snoozed_until, needs_po: days ? false : (S.alert || {}).needs_po }
-      drawSupplier(); note(days ? `Alert snoozed until ${fmtD(row.snoozed_until)}.` : 'Snooze cleared.', true)
+      S.alert = { ...(S.alert || {}), snoozed_until: row.snoozed_until, needs_po: date ? false : (S.alert || {}).needs_po }
+      refreshOrderBadge(true)
+      drawSupplier(); note(date ? `Alert snoozed until ${fmtD(row.snoozed_until)}.` : 'Snooze cleared.', true)
     }
+    const snooze = days => snoozeTo(days ? addDays(todayStr(), days) : null)
 
     // ---------------------------------------------------------- the checks
     function spikeInfo(code, days = 28) {
@@ -7893,8 +8005,9 @@
       delete S.adj[code]; closeModal(); drawSupplier()
     }
     // Exporting the order means it is about to be entered in MYOB, so the supplier comes off the "needs a PO" list and loses its red flag.
-    // It is held off for ORDERED_DAYS (the PO shows up in MYOB's On PO within minutes, so after that the normal rules take over again).
-    const ORDERED_DAYS = 14
+    // It is held off until tomorrow. A PO entered in MYOB shows up as On PO within minutes (the sync runs every 15 minutes), so by tomorrow the lines are covered and
+    // the supplier stays off the list. If the PO was never entered, the lines are still low and the supplier comes back, red, on its own.
+    const ORDERED_DAYS = 0   // held off for the rest of today only: it is back on the list tomorrow morning unless the PO has reached MYOB (then the lines are no longer low)
     async function markSupplierOrdered() {
       const row = { accno: S.accno, enabled: !S.alert || S.alert.enabled !== false, min_lines: S.alert ? S.alert.min_lines : null, min_value: S.alert ? S.alert.min_value : null,
         snoozed_until: addDays(todayStr(), ORDERED_DAYS), note: `Ordered ${todayStr()} (CSV exported)`, updated_by: me.name, updated_at: new Date().toISOString() }
@@ -7902,7 +8015,7 @@
       if (error) return note('The CSV was saved, but the supplier could not be marked as ordered: ' + error.message)
       S.alert = { ...(S.alert || {}), snoozed_until: row.snoozed_until, needs_po: false }
       refreshOrderBadge(true)
-      note(`Exported. ${S.sup.name} is marked as ordered and is off the Ordering list for ${ORDERED_DAYS} days. Use "Clear snooze" on this page to bring it back.`, true)
+      note(`Exported. ${S.sup.name} is marked as ordered and is off the Ordering list until tomorrow. If the PO has not reached MYOB by then it comes back on the list. Use "Clear snooze" on this page to bring it back sooner.`, true)
     }
     function exportCsv() {
       const ls = orderLines()
