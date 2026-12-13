@@ -7360,7 +7360,7 @@
         const spCodes = [...new Set([...checks.filter(c => c.spiking).map(c => c.stock_code), ...oneOffCodes])]
         const boRows = [], custRows = []
         for (const ch of chunks(boCodes)) boRows.push(...await tryAll(() => supabase.from('pur_backorders').select('*').in('stock_code', ch).order('line_id')))
-        for (const ch of chunks(spCodes)) custRows.push(...await tryAll(() => supabase.from('pur_sales_cust').select('*').in('stock_code', ch).gte('day', addDays(todayStr(), -380)).order('day')))
+        for (const ch of chunks(spCodes)) custRows.push(...await tryAll(() => supabase.from('pur_sales_cust').select('*').in('stock_code', ch).gte('day', addDays(todayStr(), -380)).order('stock_code').order('day').order('accno')))
         const group = rows => { const m = {}; rows.forEach(r => { (m[r.stock_code] = m[r.stock_code] || []).push(r) }); return m }
         const adj = {}; adjRows.filter(a => !a.expires_on || a.expires_on >= todayStr()).forEach(a => { adj[a.stock_code] = a })
         const mine = new Set(items.map(i => i.stock_code))
@@ -7419,9 +7419,10 @@
       const todo = need.filter(c => !(c in S.cust))
       for (let k = 0; k < todo.length; k += 120) {
         const ch = todo.slice(k, k + 120)
-        const [{ data: cu }, { data: bo }] = await Promise.all([
-          supabase.from('pur_sales_cust').select('*').in('stock_code', ch).gte('day', addDays(todayStr(), -380)).order('day'),
-          supabase.from('pur_backorders').select('*').in('stock_code', ch).order('line_id')])
+        // fetchAll: the database sends at most 1000 rows a request, and 120 parts with a year of sales go well past that (the newest sales were cut off)
+        const [cu, bo] = await Promise.all([
+          fetchAll(() => supabase.from('pur_sales_cust').select('*').in('stock_code', ch).gte('day', addDays(todayStr(), -380)).order('stock_code').order('day').order('accno')),
+          fetchAll(() => supabase.from('pur_backorders').select('*').in('stock_code', ch).order('line_id'))])
         ;(cu || []).forEach(r => { (S.cust[r.stock_code] = S.cust[r.stock_code] || []).push(r) })
         ;(bo || []).forEach(r => { (S.bo[r.stock_code] = S.bo[r.stock_code] || []).push(r) })
         ch.forEach(c => { if (!(c in S.cust)) S.cust[c] = [] })
@@ -7660,10 +7661,13 @@
       })
     }
     // Column sorting: click a heading to sort ascending, again for descending, a third time to go back to the grouped view.
+    // Free stock, the way MYOB counts it: stock + on POs + received but not yet costed (MYOB still treats those as incoming) - on sales orders.
+    // (MYOB's X_FREESTK field is 0 for every part and its stock levels table is empty, so there is no stored figure to read.)
+    const freeStock = it => Number(it.in_stock) + (Number(it.on_order) || 0) + (Number(it.received_uncosted) || 0) - (Number(it.on_sales_order) || 0)
     const SORTS = {
       code: it => it.stock_code, desc: it => it.description, supp: it => it.supplier_code,
       stock: it => Number(it.in_stock), onpo: it => Number(it.on_order), rcvd: it => Number(it.received_uncosted) || 0,
-      total: it => Number(it.in_stock) + (Number(it.received_uncosted) || 0), onso: it => Number(it.on_sales_order) || 0,
+      total: it => freeStock(it), onso: it => Number(it.on_sales_order) || 0,
       sold: it => Number(it.last12), next3: it => it._fc.slice(0, 3).reduce((a, b) => a + b, 0),
       cover: it => it._level > 0 ? Number(it.position) / it._level : null, orderby: it => it._status === 'none' ? null : it._orderBy,
       moq: it => it._moq, qty: it => qtyOf(it), value: it => qtyOf(it) * cost(it),
@@ -7689,7 +7693,7 @@
             <td class="po-codecell" data-hist="${esc(it.stock_code)}"><b>${esc(it.stock_code)}</b></td><td>${esc(it.description)}</td><td class="po-dim">${esc(it.supplier_code)}</td>
             <td class="num">${num(it.in_stock)}</td><td class="num">${num(it.on_order)}${it.next_po_due ? `<div class="po-dim" style="font-size:11px">due ${fmtD(it.next_po_due)}</div>` : ''}</td>
             <td class="num">${Number(it.received_uncosted) > 0 ? `<b>${num(it.received_uncosted)}</b>` : ''}</td><!-- rx-received -->
-            <td class="num"><b>${num(Number(it.in_stock) + Number(it.received_uncosted || 0))}</b></td><!-- rx-total -->
+            <td class="num"><b>${num(freeStock(it))}</b></td><!-- rx-total -->
             <td class="num">${num(it.on_sales_order) || ''}</td><td class="num">${num(it.last12)}</td><td class="num">${num(next3)}</td>
             <td class="num">${monthsNow == null ? '' : num(monthsNow, 1)}</td><td class="num">${ob}</td>
             <td class="num po-dim">${it._moq > 1 ? 'MOQ ' + it._moq : ''}${it._pack > 1 ? ` /${it._pack}` : ''}</td>
@@ -7713,7 +7717,7 @@
       if (shown > LIMIT) html += `<tr><td colspan="16" class="muted" style="text-align:center;padding:14px">Showing the first ${LIMIT} lines. Search to find others.</td></tr>`
       const exr = extraReqs()
       const exHtml = exr.length ? `<div class="po-sub" style="margin:14px 10px 4px">Requested parts not in this supplier's list (${exr.length})</div><table class="grid"><thead><tr><th>Code</th><th>Description</th><th class="num">Qty</th><th>Requested by</th></tr></thead><tbody>${exr.map(r => `<tr><td><b>${esc(r.stock_code)}</b></td><td>${esc(r.description)}</td><td class="num">${num(r.qty)}</td><td class="po-dim">${esc(r.requested_by)}</td></tr>`).join('')}</tbody></table>` : ''
-      $('poLines').innerHTML = exHtml + `<table class="grid"><thead><tr>${th('code', 'Code')}${th('desc', 'Description')}${th('supp', 'Supp. code')}${th('stock', 'Stock', 'num')}${th('onpo', 'On PO', 'num')}${th('rcvd', 'Rcvd, not costed', 'num', 'Received on a PO but not costed yet, so not in Stock. Counted in the forecast.')}${th('total', 'Total stock', 'num', 'Stock plus received-not-costed: what is physically on hand. The forecast works from this.')}
+      $('poLines').innerHTML = exHtml + `<table class="grid"><thead><tr>${th('code', 'Code')}${th('desc', 'Description')}${th('supp', 'Supp. code')}${th('stock', 'Stock', 'num')}${th('onpo', 'On PO', 'num')}${th('rcvd', 'Rcvd, not costed', 'num', 'Received on a PO but not costed yet, so not in Stock. Counted in the forecast.')}${th('total', 'Free stock', 'num', 'Stock, plus what is on POs and received but not yet costed, less what is on sales orders: the same as Free stock in MYOB.')}
         ${th('onso', 'On SO', 'num')}${th('sold', 'Sold 12m', 'num')}${th('next3', 'Next 3m', 'num')}${th('cover', 'Months cover', 'num')}${th('orderby', 'Order by', 'num')}
         ${th('moq', 'MOQ/pack', 'num')}${th('qty', 'Order qty', 'num')}${th('value', 'Value', 'num')}<th>Why</th></tr></thead>
         <tbody>${html || `<tr><td colspan="16" class="muted" style="text-align:center;padding:30px">No lines to show. Try "Everything selling".</td></tr>`}</tbody></table>`
