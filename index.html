@@ -406,6 +406,12 @@
   tr.dash-row:hover td { background: #F4F7FB; }
   .dash-flag { display: inline-block; padding: 1px 8px; border-radius: 99px; background: #EEF1F6; color: var(--slate); font-size: 12px; font-weight: 600; }
   .prio-badge.sm { min-width: 28px; height: 28px; margin: 0; font-size: 14px; }
+  .staff-pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-weight: 700; font-size: 12.5px; white-space: nowrap; }
+  .staff-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 12px; }
+  .staff-bar button { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border: 2px solid var(--border); border-radius: 999px; background: #fff; font: inherit; font-weight: 700; font-size: 14px; cursor: pointer; }
+  .staff-bar button i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .staff-bar button b { background: var(--err); color: #fff; border-radius: 999px; padding: 0 7px; font-size: 12px; }
+  .staff-bar button.on { border-color: var(--fg, var(--navy)); background: var(--bg, var(--navy)); color: var(--fg, #fff); }
   .part-search { background: #fff; border: 3px solid var(--navy, #1b3a5c); border-radius: 16px; padding: 22px 26px; margin-bottom: 22px; }
   .part-search label { display: block; font-size: 30px; font-weight: 800; margin-bottom: 10px; }
   .part-search input { width: 100%; box-sizing: border-box; font-size: 34px; font-weight: 700; padding: 14px 18px; border: 3px solid var(--border); border-radius: 12px; text-transform: uppercase; }
@@ -3549,7 +3555,7 @@
     if (h === '#/receive' || h === '#/shipments') { location.replace('#/invoices'); return }
     if ((m = h.match(/^#\/edit\/([0-9a-f-]{36})$/))) return showEdit(m[1])
     if (h === '#/edit') return showShipmentChooser('edit')
-    if ((m = h.match(/^#\/ordering\/(\d+)$/))) return Ordering.showSupplier(parseInt(m[1], 10))
+    if ((m = h.match(/^#\/ordering\/(\d+)(?:\/(air))?$/))) return Ordering.showSupplier(parseInt(m[1], 10), m[2] || '')
     if (h === '#/ordering') return Ordering.showList()
     if ((m = h.match(/^#\/purchasing\/([0-9a-f-]{36})$/))) return showPurchasing(m[1])
     if (h === '#/purchasing') return showPurchasingList()
@@ -4021,9 +4027,15 @@
 
   // The 60 most recent shipments with their invoice lists (used by Invoice Creation and Shipment Reconciliation)
   async function loadShipmentCards() {
-    const { data, error } = await supabase.from('shipments')
-      .select('id, created_at, name, status, suppliers, invoice_nos, pos, summary, invoice_list').order('created_at', { ascending: false }).limit(60)
+    // Every shipment that is not completed (however old), plus the 60 newest of the rest. (It used to be only the 60 newest of everything, so
+    // a shipment still waiting to arrive dropped off the Count list once 60 newer ones, completed ones included, had been added.)
+    const cols = 'id, created_at, name, status, suppliers, invoice_nos, pos, summary, invoice_list'
+    const [live, recent] = await Promise.all([
+      fetchAll((x, y) => supabase.from('shipments').select(cols).neq('status', 'received').order('created_at', { ascending: false }).order('id').range(x, y)).then(d => ({ data: d }), e => ({ error: e })),
+      supabase.from('shipments').select(cols).eq('status', 'received').order('created_at', { ascending: false }).limit(60)])
+    const error = live.error || recent.error
     if (error) throw new Error(error.message)
+    const data = [...live.data, ...(recent.data || [])].sort((p, q) => String(q.created_at).localeCompare(String(p.created_at)))
     // shipments made before grouping existed have no invoice_list yet
     const legacy = data.filter(s => !(s.invoice_list || []).length && (s.invoice_nos || []).length)
     if (legacy.length) {
@@ -7182,7 +7194,13 @@
     }
 
     // ---------------------------------------------------------- supplier list
-    let listMode = 'attention', listSearch = '', suppliers = null
+    let listSort = { key: '', dir: 1 }, listMode = 'all', listSearch = '', suppliers = null
+    let staffFilter = lblStore.get('ordering_staff') || ''   // '' = everyone, '__none' = nobody responsible, else a staff name (remembered on this PC)
+    // each person gets their own colour (in alphabetical order, so it stays the same from day to day)
+    const STAFF_COLOURS = [['#dbeafe', '#1e40af'], ['#dcfce7', '#166534'], ['#fef3c7', '#92400e'], ['#fce7f3', '#9d174d'], ['#ede9fe', '#5b21b6'], ['#ccfbf1', '#115e59'], ['#ffedd5', '#9a3412'], ['#e2e8f0', '#334155']]
+    let staffNames = []
+    const staffColour = n => STAFF_COLOURS[Math.max(0, staffNames.indexOf(n)) % STAFF_COLOURS.length]
+    const staffPill = n => { if (!n) return '<span class="po-dim">—</span>'; const [bg, fg] = staffColour(n); return `<span class="staff-pill" style="background:${bg};color:${fg}">${esc(n)}</span>` }
     async function showList() {
       renderSidebar('ordering')
       setTop('Ordering', 'Loading…')
@@ -7192,9 +7210,57 @@
         const { data, error } = await supabase.from('pur_supplier_urgency').select('*')
         if (error) throw error
         suppliers = data
+        // who is responsible for each supplier (the salesperson on the supplier in MYOB); nothing is shown until purchasing_staff.sql has been run and the sync has sent it
+        const who = await supabase.from('pur_suppliers').select('accno, staff_name')
+        const by = {}; (who.data || []).forEach(r => { by[r.accno] = r.staff_name || '' })
+        suppliers.forEach(s => { s.staff_name = by[s.accno] || '' })
+        staffNames = [...new Set(suppliers.map(s => s.staff_name).filter(Boolean))].sort((p, q) => p.localeCompare(q))
+        // The numbers on this list are worked out here from each supplier's lines, with the same stocking rule the supplier page uses
+        // (not stocked: under 2 units sold in 12 months, only one customer, or a one-off), so they agree with what the page tells you to order.
+        // Suppliers with an air option are listed twice (Sea and Air) and their lines are split by the Sea ticks.
+        splitStats = {}
+        try {
+          const accs = suppliers.map(s => s.accno)
+          const seaSet = new Set((await fetchAll(() => supabase.from('pur_item_sea').select('stock_code').order('stock_code')).catch(() => [])).map(r => r.stock_code))
+          const prm = await supabase.from('pur_supplier_params').select('accno,lead_days').lt('accno', 0)
+          const airLeadOf = {}; (prm.data || []).forEach(r => { if (r.lead_days != null) airLeadOf[-r.accno] = Number(r.lead_days) })
+          const lowBuyers = {}   // parts bought by one customer only (purchasing_buyers.sql): not stocked
+          try { (await fetchAll(() => supabase.from('pur_item_buyers').select('stock_code,units,buyers').order('stock_code'))).forEach(r => { lowBuyers[r.stock_code] = r }) } catch (e) { }
+          const spent = new Set()   // a one-off that was nearly all the sales
+          try { (await fetchAll(() => supabase.from('pur_item_adjust').select('stock_code,accno,multiplier').order('stock_code'))).forEach(r => { if (r.accno && Number(r.multiplier) <= 0.05) spent.add(r.stock_code) }) } catch (e) { }
+          const rowsP = await fetchAll(() => supabase.from('pur_plan').select('supplier_accno,stock_code,status,last12,days_cover,lead_days,spike_ratio,sold_28d,order_by,suggested_value').order('supplier_accno').order('stock_code'))
+          const sp = suppliers.filter(s => s.air_days), spAcc = new Set(sp.map(s => s.accno))
+          let chk = []; if (sp.length) { try { chk = await fetchAll(() => supabase.from('pur_item_checks').select('supplier_accno,stock_code,bo_check').in('supplier_accno', sp.map(s => s.accno)).in('bo_check', ['bo_none', 'bo_short']).order('supplier_accno').order('stock_code')) } catch (e) { } }
+          const t = todayStr()
+          const notStocked = r => { const u = Number(r.last12) || 0; if (u < 2 || spent.has(r.stock_code)) return true; const b = lowBuyers[r.stock_code]; return !!(b && Number(b.buyers) > 0 && Number(b.buyers) < 2 && Number(b.units) >= 0.9 * u) }
+          const mk = () => ({ bo: 0, lines_order: 0, lines_topup: 0, lines_at_risk: 0, lines_spiking: 0, value_with_topups: 0, order_by: null, items_selling: 0 })
+          const by = {}; rowsP.forEach(r => { (by[r.supplier_accno] = by[r.supplier_accno] || []).push(r) })
+          for (const s of suppliers) {
+            const split = spAcc.has(s.accno), L = airLeadOf[s.accno] ?? (Number(s.air_days) || 0)
+            const st = split ? { sea: mk(), air: mk() } : { all: mk() }
+            for (const r of by[s.accno] || []) {
+              const v = split ? (seaSet.has(r.stock_code) ? 'sea' : 'air') : 'all', o = st[v], lead = v === 'air' ? L : Number(r.lead_days)
+              const sells = !notStocked(r), dc = r.days_cover == null ? null : Number(r.days_cover)
+              if (sells) o.items_selling++
+              let status = sells ? r.status : 'ok'
+              if (v === 'air') status = sells && dc != null && dc <= lead ? 'order' : sells && (r.status === 'order' || r.status === 'topup') ? 'topup' : 'ok'
+              if (status === 'order') o.lines_order++
+              if (status === 'topup') o.lines_topup++
+              if (sells && dc != null && dc < lead) o.lines_at_risk++
+              if (sells && Number(r.spike_ratio) >= 5 && Number(r.sold_28d) >= 5) o.lines_spiking++
+              if (status === 'order' || status === 'topup') {
+                o.value_with_topups += Number(r.suggested_value) || 0
+                const ob = v !== 'air' ? r.order_by : (dc != null ? addDays(t, Math.round(dc - lead)) : r.order_by)
+                if (ob && (!o.order_by || ob < o.order_by)) o.order_by = ob
+              }
+            }
+            if (split) for (const c of chk) if (c.supplier_accno === s.accno) st[seaSet.has(c.stock_code) ? 'sea' : 'air'].bo++   // a back-ordered part is listed under the order it is allocated to
+            splitStats[s.accno] = st
+          }
+        } catch (e) { console.warn('list numbers worked out by the database instead', e); splitStats = {} }
         const [a, m] = await Promise.all([supabase.from('pur_supplier_alerts').select('*'),
           supabase.from('pur_requests').select('*').eq('status', 'new').order('received_at', { ascending: false })])
-        alertsMissing = !!a.error; alerts = {}; (a.data || []).forEach(r => { alerts[r.accno] = r })
+        alertsMissing = !!a.error; alertsErr = a.error ? (a.error.message || String(a.error)) : ''; alerts = {}; (a.data || []).forEach(r => { alerts[r.accno] = r })
         const tr = await supabase.from('pur_supplier_trigger').select('accno,note,snoozed_until'); trigNotes = {}; (tr.data || []).forEach(r => { trigNotes[r.accno] = r })
         inbox = m.error ? [] : (m.data || [])
       } catch (e) {
@@ -7204,7 +7270,7 @@
       drawList()
       refreshOrderBadge(true)
     }
-    let trigNotes = {}
+    let trigNotes = {}, splitStats = {}, alertsErr = ''
     const isSnoozed = s => { const al = alerts[s.accno]; return !!(al && al.snoozed_until && al.snoozed_until >= todayStr()) }
     function urgency(s) {
       const al = alerts[s.accno]
@@ -7223,13 +7289,51 @@
       if (s.lines_topup > 0 || s.lines_at_risk > 0) return { cls: 'amber', label: 'Coming up', rank: 2 }
       return { cls: 'green', label: 'OK', rank: 3 }
     }
+    // Air order days: the 15th and the 30th of each month (the last day of February), moved to the closest business day (a Saturday goes back to
+    // the Friday, a Sunday forward to the Monday). On that day the suppliers that have an air option are pinned to the top of the list.
+    // Public holidays are not allowed for.
+    const AIR_DAYS_OF_MONTH = [15, 30]
+    const airOrderDays = today => {
+      const y = +today.slice(0, 4), m = +today.slice(5, 7), out = []
+      for (const [yy, mm] of [[m === 1 ? y - 1 : y, m === 1 ? 12 : m - 1], [y, m]]) {   // last month too: a 30th on a Sunday moves to the 1st
+        const last = new Date(Date.UTC(yy, mm, 0)).getUTCDate()
+        for (const d of AIR_DAYS_OF_MONTH) {
+          const dt = new Date(Date.UTC(yy, mm - 1, Math.min(d, last))), wd = dt.getUTCDay()
+          if (wd === 6) dt.setUTCDate(dt.getUTCDate() - 1); else if (wd === 0) dt.setUTCDate(dt.getUTCDate() + 1)
+          out.push(dt.toISOString().slice(0, 10))
+        }
+      }
+      return out
+    }
+    const isAirDay = () => airOrderDays(todayStr()).includes(todayStr())
+    const airPinned = s => !!s.air_days && isAirDay()
     function drawList() {
-      const all = suppliers.filter(s => s.items_selling > 0)
+      const withSales = suppliers.filter(s => s.items_selling > 0)
+      if (staffFilter && staffFilter !== '__none' && !staffNames.includes(staffFilter)) staffFilter = ''
+      const all = withSales.filter(s => !staffFilter || (staffFilter === '__none' ? !s.staff_name : s.staff_name === staffFilter))
       let rows = all
-      if (listMode === 'attention') rows = rows.filter(s => s.lines_order + s.lines_topup + s.lines_at_risk > 0 && !isSnoozed(s))   // ordered or snoozed suppliers drop off this view
-      if (listSearch) rows = rows.filter(s => (s.name || '').toLowerCase().includes(listSearch.toLowerCase()) || String(s.accno) === listSearch)
-      rows = rows.map(s => ({ ...s, u: urgency(s) })).sort((a, b) =>
-        a.u.rank - b.u.rank || (b.lines_at_risk || 0) - (a.lines_at_risk || 0) || (a.order_by || '9999').localeCompare(b.order_by || '9999') || (b.monthly_value_at_risk || 0) - (a.monthly_value_at_risk || 0))
+      if (listMode === 'attention') rows = rows.filter(s => airPinned(s) || (s.lines_order + s.lines_topup + s.lines_at_risk > 0 && !isSnoozed(s)))   // ordered or snoozed suppliers drop off this view
+      if (listSearch) rows = rows.filter(s => (s.name || '').toLowerCase().includes(listSearch.toLowerCase()) || (s.staff_name || '').toLowerCase().includes(listSearch.toLowerCase()) || String(s.accno) === listSearch)
+      rows = rows.map(s => ({ ...s, u: urgency(s) })).flatMap(s => {
+            if (!s.air_days) {
+              const st = splitStats[s.accno] && splitStats[s.accno].all
+              if (!st) return [s]
+              const r = { ...s, ...st, bo: undefined }
+              if (st.lines_order + st.lines_topup + st.lines_at_risk === 0 && s.u.rank <= 2) r.u = { cls: 'green', label: 'OK', rank: 3 }
+              return [r]
+            }
+            return ['sea', 'air'].map(v => {
+              const st = splitStats[s.accno] && splitStats[s.accno][v], r = st ? { ...s, ...st, _v: v } : { ...s, _v: v }
+              if (st) r.u = st.lines_order + st.lines_topup + st.lines_at_risk === 0 ? { cls: 'green', label: 'OK', rank: 3 } : (u => ({ ...u, why: u.rank === 0 ? `${st.lines_order + st.lines_topup + st.lines_at_risk > 0 ? Math.max(st.lines_order, st.lines_at_risk, st.lines_topup) : 0} line${Math.max(st.lines_order, st.lines_at_risk, st.lines_topup) === 1 ? '' : 's'} to look at on this order` : u.why }))(urgency(r))
+              return r
+            })
+          })   // Sea / Air rows get their own numbers before sorting
+      const boOf = s => s._v && splitStats[s.accno] ? s.bo : (alerts[s.accno] ? alerts[s.accno].bo_none + alerts[s.accno].bo_short : 0)
+      const LSORT = { name: s => s.name, staff: s => s.staff_name || '', order_by: s => s.order_by || '9999', order: s => s.lines_order || 0, topup: s => s.lines_topup || 0, risk: s => s.lines_at_risk || 0,
+        spike: s => s.lines_spiking || 0, bo: boOf, est: s => Number(s.value_with_topups) || 0, lead: s => Number(s.lead_days_max) || 0 }
+      if (listSort.key) rows.sort((a, b) => { const x = LSORT[listSort.key](a), y = LSORT[listSort.key](b); return (typeof x === 'string' ? x.localeCompare(y) : x - y) * listSort.dir })
+      else rows.sort((a, b) =>
+        (airPinned(b) ? 1 : 0) - (airPinned(a) ? 1 : 0) || a.u.rank - b.u.rank || (b.lines_at_risk || 0) - (a.lines_at_risk || 0) || (a.order_by || '9999').localeCompare(b.order_by || '9999') || (b.monthly_value_at_risk || 0) - (a.monthly_value_at_risk || 0))
       const nowCount = all.filter(s => urgency(s).rank === 0).length
       const toCheck = all.reduce((t, s) => t + (alerts[s.accno] ? alerts[s.accno].bo_none + alerts[s.accno].bo_short : 0), 0)
       const soonCount = all.filter(s => urgency(s).rank === 1).length
@@ -7243,32 +7347,46 @@
           <div class="po-card"><div class="big" style="color:${toCheck ? 'var(--err)' : 'inherit'}">${toCheck}</div><div class="lbl">back-order lines to check</div></div>
           <div class="po-card"><div class="big">${inbox.length}</div><div class="lbl">emailed requests to assign</div></div>
         </div>
-        ${alertsMissing ? `<div class="notice warn">The PO alerts and checks need <b>purchasing_alerts.sql</b> to be run once in Supabase. Until then this list uses the old rule.</div>` : ''}
+        ${staffNames.length ? `<div class="staff-bar"><span class="po-dim">Responsible:</span>
+          <button data-staff="" class="${!staffFilter ? 'on' : ''}">Everyone</button>
+          ${staffNames.map(n => { const [bg, fg] = staffColour(n), k = withSales.filter(s => s.staff_name === n && urgency(s).rank === 0 && !isSnoozed(s)).length
+            return `<button data-staff="${esc(n)}" class="${staffFilter === n ? 'on' : ''}" style="--bg:${bg};--fg:${fg}"><i style="background:${fg}"></i>${esc(n)}${k ? `<b>${k}</b>` : ''}</button>` }).join('')}
+          ${withSales.some(s => !s.staff_name) ? `<button data-staff="__none" class="${staffFilter === '__none' ? 'on' : ''}">No one</button>` : ''}</div>` : ''}
+        ${isAirDay() ? `<div class="notice ok">Air order day: the suppliers with an air option are at the top of the list.</div>` : ''}
+        ${alertsMissing ? `<div class="notice warn">The PO alerts and checks need <b>purchasing_alerts.sql</b> to be run once in Supabase. Until then this list uses the old rule.<div style="margin-top:6px;font-size:12px">If it has been run before, this is probably a temporary hiccup: refresh the page. What Supabase said: <i>${esc(alertsErr)}</i></div></div>` : ''}
         ${inboxHtml()}
         <div class="po-toolbar">
-          <div class="po-seg"><button data-m="attention" class="${listMode === 'attention' ? 'on' : ''}">Needs attention</button><button data-m="all" class="${listMode === 'all' ? 'on' : ''}">All suppliers with sales</button></div>
+          
           <input class="po-search" id="poSearch" placeholder="Search supplier" value="${esc(listSearch)}">
-          <span class="po-dim">${rows.length} shown · by urgency, then most items at risk, then when the order has to be placed</span>
+          <span class="po-dim">${rows.length} shown · ${isAirDay() ? 'air suppliers first today, then ' : ''}by urgency, then most items at risk, then when the order has to be placed</span>
         </div>
         <div class="table-card po-table"><table class="grid">
-          <thead><tr><th>Supplier</th><th>Status</th><th>Order by</th><th class="num">Order now</th><th class="num">Top-ups</th>
-            <th class="num">At risk</th><th class="num">Spiking</th><th class="num">Back orders</th><th class="num">Requests</th><th class="num">Est. order</th><th class="num">Lead time</th></tr></thead>
-          <tbody>${rows.map(s => `<tr class="po-click" data-acc="${s.accno}">
-            <td><b>${esc(s.name)}</b> <span class="po-dim">#${s.accno}</span></td>
+          <thead><tr>${[['name', 'Supplier', ''], ['staff', 'Staff', ''], [null, 'Status', ''], ['order_by', 'Order by', ''], ['order', 'Order now', 'num'], ['topup', 'Top-ups', 'num'], ['risk', 'At risk', 'num'], ['spike', 'Spiking', 'num'], ['bo', 'Back orders', 'num'], [null, 'Requests', 'num'], ['est', 'Est. order', 'num'], ['lead', 'Lead time', 'num']]
+            .map(([k, l, c]) => k ? `<th class="sortable ${c}${listSort.key === k ? ' sorted' : ''}" data-lsort="${k}" title="Click to sort. Click again to reverse, and a third time to go back to the usual order.">${l}${listSort.key === k ? (listSort.dir > 0 ? ' ▲' : ' ▼') : ''}</th>` : `<th class="${c}">${l}</th>`).join('')}</tr></thead>
+          <tbody>${rows.map(s => `<tr class="po-click" data-acc="${s.accno}" data-v="${s._v === 'air' ? 'air' : ''}">
+            <td><b>${esc(s.name)}${s._v ? ' — ' + (s._v === 'air' ? 'Air' : 'Sea') : ''}</b> <span class="po-dim">#${s.accno}</span>${airPinned(s) ? ' <span class="po-tag" style="background:#e0ecff;color:#1b3a8a">Air order day</span>' : ''}</td>
+            <td>${staffPill(s.staff_name)}</td>
             <td><span class="po-pill ${s.u.cls}" title="${esc(s.u.why || '')}">${esc(s.u.label)}</span>${s.u.why && s.u.rank === 0 ? `<div class="po-dim" style="font-size:11px">${esc(s.u.why)}</div>` : ''}</td>
             <td>${s.order_by ? fmtD(s.order_by) : '<span class="po-dim">—</span>'}</td>
             <td class="num">${s.lines_order || ''}</td><td class="num">${s.lines_topup || ''}</td>
             <td class="num">${s.lines_at_risk ? `<span style="color:var(--err);font-weight:700">${s.lines_at_risk}</span>` : ''}</td>
             <td class="num">${s.lines_spiking || ''}</td>
-            <td class="num">${alerts[s.accno] && alerts[s.accno].bo_none + alerts[s.accno].bo_short ? `<span style="color:var(--err);font-weight:700">${alerts[s.accno].bo_none + alerts[s.accno].bo_short}</span>` : ''}</td>
-            <td class="num">${alerts[s.accno] && alerts[s.accno].open_requests ? alerts[s.accno].open_requests : ''}</td>
+            <td class="num">${(s._v && splitStats[s.accno] ? s.bo : alerts[s.accno] && alerts[s.accno].bo_none + alerts[s.accno].bo_short) ? `<span style="color:var(--err);font-weight:700">${s._v && splitStats[s.accno] ? s.bo : alerts[s.accno].bo_none + alerts[s.accno].bo_short}</span>` : ''}</td>
+            <td class="num">${s._v !== 'sea' && alerts[s.accno] && alerts[s.accno].open_requests ? alerts[s.accno].open_requests : ''}</td>
             <td class="num">${s.value_with_topups ? money(s.value_with_topups, s.currency) : ''}</td>
             <td class="num">${leadLabel(s.lead_days_min, s.lead_days_max)}${s.lead_default_used ? ' <span class="po-tag">default</span>' : ''}${s.air_days ? `<div class="po-dim" style="font-size:11px">air ${s.air_days}d</div>` : ''}</td>
-          </tr>`).join('') || `<tr><td colspan="11" class="muted" style="padding:30px;text-align:center">Nothing needs attention.</td></tr>`}</tbody>
+          </tr>`).join('') || `<tr><td colspan="12" class="muted" style="padding:30px;text-align:center">No suppliers to show.</td></tr>`}</tbody>
         </table></div>`
-      content.querySelectorAll('.po-seg button').forEach(b => b.onclick = () => { listMode = b.dataset.m; drawList() })
+      content.querySelectorAll('th[data-lsort]').forEach(h => h.onclick = () => {
+        const k = h.dataset.lsort
+        if (listSort.key !== k) listSort = { key: k, dir: ['name', 'staff', 'order_by'].includes(k) ? 1 : -1 }   // numbers start biggest first
+        else if (listSort.dir === (['name', 'staff', 'order_by'].includes(k) ? 1 : -1)) listSort.dir *= -1
+        else listSort = { key: '', dir: 1 }
+        drawList()
+      })
+      content.querySelectorAll('.staff-bar button').forEach(b => b.onclick = () => { staffFilter = b.dataset.staff; lblStore.set('ordering_staff', staffFilter); drawList() })
       const se = $('poSearch'); se.oninput = () => { listSearch = se.value.trim(); drawList(); const n = $('poSearch'); n.focus(); n.setSelectionRange(n.value.length, n.value.length) }
-      content.querySelectorAll('tr.po-click').forEach(tr => tr.onclick = () => location.hash = `#/ordering/${tr.dataset.acc}`)
+      content.querySelectorAll('tr.po-click').forEach(tr => tr.onclick = () => location.hash = `#/ordering/${tr.dataset.acc}${tr.dataset.v ? '/' + tr.dataset.v : ''}`)
       wireInbox()
     }
 
@@ -7336,7 +7454,7 @@
 
     // ---------------------------------------------------------- one supplier
     let S = null
-    async function showSupplier(accno) {
+    async function showSupplier(accno, variant = '') {
       renderSidebar('ordering')
       setTop('Ordering', 'Loading forecast…')
       content.innerHTML = `<div class="empty-state">Loading forecast…</div>`
@@ -7374,10 +7492,27 @@
           accno, sup: sup || { name: `Supplier #${accno}`, currency: '' }, leads: leads || [], items,
           sortKey: 'qty', sortDir: -1, sortLabel: 'Order qty', lead: null, mainLead: items.length ? mostCommon(items.map(i => i.lead_days)) : (settings.default_lead_days || 90),
           coverDays: settings.review_days || 30, coverManual: false, extraMonths: 0, z: z0,
-          adjust: 0, maxMonths: 12, target: 0, fill: false, show: 'order', locked: {}, filled: {}, search: '',
+          adjust: 0, maxMonths: 12, target: 0, fill: false, show: 'all', locked: {}, filled: {}, search: '',
           checks, checkBy: Object.fromEntries(checks.map(c => [c.stock_code, c])), bo: group(boRows), cust: group(custRows), adj, reqs,
           alert: trigRes && trigRes.data ? trigRes.data : null, missing, tab: null, showCovered: false
         }
+        S.sea = new Set(); S.stay = {}; S.variant = variant; S.ordTab = variant === 'air' ? 'air' : 'sea'; S.splitOff = false
+        try { (await fetchAll(() => supabase.from('pur_item_sea').select('stock_code').order('stock_code'))).forEach(r => S.sea.add(r.stock_code)) } catch (e) { S.seaMissing = true }
+        try {   // settings saved by hand for this supplier (used for air freight suppliers); without them MYOB's settings are used
+          const split0 = isSplit()
+          S.ordTab = split0 ? (variant === 'air' ? 'air' : 'sea') : 'air'
+          S.params = null
+          const { data: pr, error: pe } = (split0 && variant !== 'air') ? { data: null } : await supabase.from('pur_supplier_params').select('*').eq('accno', paramKey()).maybeSingle()
+          if (pe) throw pe
+          S.params = pr || null
+          if (pr) {
+            S.lead = pr.lead_days; S.coverManual = pr.cover_days != null; if (pr.cover_days != null) S.coverDays = Number(pr.cover_days)
+            S.extraMonths = Number(pr.extra_months) || 0; if (pr.z != null) S.z = Number(pr.z)
+            S.adjust = Number(pr.adjust_pct) || 0; if (pr.max_months != null) S.maxMonths = Number(pr.max_months)
+          }
+        } catch (e) { S.params = null; S.paramsMissing = true }
+        if (isSplit() && S.ordTab === 'air' && !S.params) S.coverManual = true   // the air order is set by hand, never from MYOB
+        S.coverDays = S.coverDays || 30
         S.codeMap = new Map()
         for (const it of items) { S.codeMap.set(up(it.stock_code), it) }
         for (const it of items) { if (it.supplier_code && !S.codeMap.has(up(it.supplier_code))) S.codeMap.set(up(it.supplier_code), it) }
@@ -7493,11 +7628,20 @@
       const lead = Number(S.lead ?? S.mainLead) || 0, raw = Math.round(mto * 30 - lead)
       return { days: Math.max(raw, 14), mto, lead, short: raw < 14 }
     }
+    // Air / Sea split: a supplier with an air lead time is ordered by air by default; the few lines ticked "Sea" go on a separate sea order.
+    const airEntry = () => S.leads.find(l => l.mode === 'air' && !l.category) || S.leads.find(l => l.mode === 'air')
+    const isSplit = () => !!airEntry() && !S.splitOff
+    const paramKey = () => isSplit() && S.ordTab === 'air' ? -S.accno : S.accno
+    const splitSea = () => isSplit() && S.ordTab === 'sea'   // the Sea page of an air/sea supplier always uses MYOB's settings
+    const isSea = it => S.sea.has(it.stock_code)
+    const tabOf = it => isSea(it) ? 'sea' : 'air'
+    const leadOf = it => isSplit() ? (tabOf(it) === S.ordTab && S.lead != null ? S.lead : isSea(it) ? it.lead_days : Number(airEntry().lead_days)) : (S.lead ?? it.lead_days)
+    const coverFor = L => { if (S.coverManual) return S.coverDays; const mto = Number(S.sup && S.sup.months_to_order); return mto > 0 ? Math.max(Math.round(mto * 30 - L), 14) : S.coverDays }
     const coverNow = () => { const a = !S.coverManual && autoCover(); return a ? a.days : S.coverDays }
     const daysLabel = d => d < 30 ? (d === 14 ? '2 weeks' : d + ' days') : d % 30 === 0 ? (d / 30) + ' month' + (d > 30 ? 's' : '') : d + ' days'
     function recalc() {
       const t = todayStr(), adj0 = 1 + (Number(S.adjust) || 0) / 100
-      const after = coverNow() + S.extraMonths * 30
+      const afterG = coverNow() + S.extraMonths * 30
       const reqSum = new Map()   // open special requests, added on top of the forecast quantity
       for (const r of S.reqs) { const hit = reqItem(r); if (hit) reqSum.set(hit, (reqSum.get(hit) || 0) + (Number(r.qty) || 0)) }
       for (const it of S.items) {
@@ -7506,7 +7650,8 @@
         const nsWhy = notStockedWhy(it)
         const spent = oneOffAdj <= 0.05 || !!nsWhy   // a one-off that was nearly all the sales, or an item that fails the stocking rule: nothing to forecast
         const fc = it.fc.map(x => spent ? 0 : x * adj)
-        const L = S.lead ?? it.lead_days
+        const L = leadOf(it)
+        const after = isSplit() ? coverFor(L) + S.extraMonths * 30 : afterG
         const level = spent ? 0 : Number(it.level) * adj
         const oneOff = S.adj[it.stock_code] && S.adj[it.stock_code].accno ? (Number(S.adj[it.stock_code].multiplier) || 1) : 1
         const safety = spent ? 0 : S.z * it.sigma * oneOff * Math.sqrt(L / 30)   // a one-off spike must not leave a big safety stock behind either
@@ -7570,12 +7715,13 @@
       recalc()
       if (!S.ooBusy) { S.ooBusy = true; ensureOneOffs().then(ch => { S.ooBusy = false; if (ch) drawSupplier() }).catch(e => { S.ooBusy = false; console.warn('one-off check skipped', e) }) }
       const s = S.sup, cur = s.currency || ''
-      setTop(s.name, `#${S.accno} · ${cur} · ${num(S.items.length)} active items · ${syncText}`,
+      setTop(s.name + (isSplit() ? (S.ordTab === 'air' ? ' — Air' : ' — Sea') : ''), `#${S.accno} · ${cur} · ${num(S.items.length)} active items · ${syncText}`,
         `<a class="btn ghost" href="#/ordering">← All suppliers</a><button class="btn ghost" id="poCopy">Copy order text</button><button class="btn ghost" id="poPlaced">Mark order placed</button><button class="btn" id="poExport">Export order (CSV)</button>`)
       $('poExport').onclick = exportCsv
       $('poCopy').onclick = copyOrderText; $('poPlaced').onclick = markPlaced   // Email draft (mailDraft) is switched off for now
-      const sea = S.leads.filter(l => l.mode === 'sea' || l.mode === 'local')
-      const air = S.leads.filter(l => l.mode === 'air'), other = S.leads.filter(l => l.mode === 'other')
+      const airPage = isSplit() && S.ordTab === 'air', seaPage = isSplit() && S.ordTab === 'sea'
+      const sea = airPage ? [] : S.leads.filter(l => l.mode === 'sea' || l.mode === 'local')   // the air order shows no sea settings, and the sea order no air settings
+      const air = seaPage ? [] : S.leads.filter(l => l.mode === 'air'), other = isSplit() ? [] : S.leads.filter(l => l.mode === 'other')
       const chip = (l, label) => `<button class="btn ghost po-small ${S.lead === l.lead_days ? 'po-on' : ''}" data-lead="${l.lead_days}">${esc(label)} ${l.lead_days}d</button>`
       const showSel = { order: 'Order now', topup: '+ Top-ups', selling: 'Everything selling', all: 'All items' }
       content.innerHTML = `
@@ -7583,17 +7729,22 @@
         <div class="panel" id="poChecksPanel"><div id="poChecks"></div></div>
         <div class="panel">
           <div style="font-weight:700;margin-bottom:10px">Order settings <span class="po-dim" style="font-weight:500;font-size:12px">— these apply to this order only, unless you save them</span></div>
+          ${splitSea() ? '<div class="po-dim" style="margin-bottom:10px;font-size:13px">The Sea order uses MYOB\'s settings. The Air order has its own saved settings.</div>' : `<div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">
+            <span class="${S.params ? '' : 'po-dim'}" style="font-size:13px">${S.params ? `<b>Using the settings you saved for this supplier</b>${S.params.updated_by ? ` (${esc(S.params.updated_by)}, ${fmtD(String(S.params.updated_at || '').slice(0, 10))})` : ''}.` : airPage ? 'Not saved yet. Set the air order settings, then save them.' : 'Using MYOB\'s settings for this supplier.'}</span>
+            <button class="btn po-small" id="poSaveParams">Save these settings for this supplier</button>
+            ${S.params ? `<button class="btn ghost po-small" id="poResetParams">${airPage ? 'Clear saved settings' : 'Go back to MYOB settings'}</button>` : ''}
+            ${S.paramsMissing ? '<span style="color:var(--err);font-size:12px">Run purchasing_params.sql in Supabase first.</span>' : ''}</div>`}
           <div class="po-settings">
             <div class="po-field"><label>Lead time (days)</label>
-              <div class="row"><input type="number" id="poLead" min="0" value="${S.lead ?? S.mainLead}">
+              <div class="row"><input type="number" id="poLead" min="0" value="${S.lead ?? (isSplit() && S.ordTab === 'air' ? airEntry().lead_days : S.mainLead)}">
                 ${sea.map(l => chip(l, l.category || (l.mode === 'local' ? 'Local' : 'Sea'))).join('')}${air.map(l => chip(l, 'Air')).join('')}${other.map(l => chip(l, 'Other')).join('')}</div>
-              <div class="hint">${S.lead == null ? 'Using each line\'s normal lead time.' : `Using ${S.lead} days for every line.`} <a href="#" id="poSaveLead">Save as supplier default</a></div></div>
+              <div class="hint">${isSplit() ? (S.ordTab === 'air' ? `<b>Air order:</b> ${S.lead == null ? `using ${airEntry().lead_days} days` : `using ${S.lead} days`}. Change it here and use "Save these settings" below to keep it.` : `<b>Sea order:</b> each line's normal MYOB lead time.`) : S.lead == null ? 'Using each line\'s normal lead time.' : `Using ${S.lead} days for every line.`} ${airPage ? '' : '<a href="#" id="poSaveLead">Save as supplier default</a>'}</div></div>
             <div class="po-field"><label>Order lasts after it arrives</label>
-              <div class="row"><select id="poCover">${(() => { const a = autoCover(), manual = S.coverManual || !a
-                  return (a ? `<option value="auto" ${!manual ? 'selected' : ''}>${esc(daysLabel(a.days))} (from MYOB)</option>` : '') +
+              <div class="row"><select id="poCover">${(() => { const a = airPage ? null : autoCover(), manual = S.coverManual || !a
+                  return (a ? `<option value="auto" ${!manual ? 'selected' : ''}>${isSplit() ? 'From MYOB (less each line\'s lead time)' : esc(daysLabel(a.days)) + ' (from MYOB)'}</option>` : '') +
                     [14, 30, 60, 90, 120, 180].map(d => `<option value="${d}" ${manual && S.coverDays === d ? 'selected' : ''}>${daysLabel(d)}</option>`).join('') +
                     (manual && ![14, 30, 60, 90, 120, 180].includes(S.coverDays) ? `<option value="${S.coverDays}" selected>${daysLabel(S.coverDays)}</option>` : '') })()}</select></div>
-              <div class="hint">${(() => { const a = autoCover(); return a && !S.coverManual ? `From MYOB: ${a.mto % 1 === 0 ? a.mto : num(a.mto, 1)} months to order less the ${a.lead} day lead time${a.short ? ' (the lead time is longer, so 2 weeks is used)' : ''}.` : a ? `Set by hand. MYOB would give ${a.days} days (${a.mto % 1 === 0 ? a.mto : num(a.mto, 1)} months to order less the ${a.lead} day lead time).` : 'Time until the next order from this supplier.' })()}</div></div>
+              <div class="hint">${(() => { const a = airPage ? null : autoCover(); return airPage ? 'Set by hand for the air order.' : a && !S.coverManual && isSplit() ? `From MYOB: ${a.mto % 1 === 0 ? a.mto : num(a.mto, 1)} months to order less each line's own lead time (air or sea).` : a && !S.coverManual ? `From MYOB: ${a.mto % 1 === 0 ? a.mto : num(a.mto, 1)} months to order less the ${a.lead} day lead time${a.short ? ' (the lead time is longer, so 2 weeks is used)' : ''}.` : a ? `Set by hand. MYOB would give ${a.days} days (${a.mto % 1 === 0 ? a.mto : num(a.mto, 1)} months to order less the ${a.lead} day lead time).` : 'Time until the next order from this supplier.' })()}</div></div>
             <div class="po-field"><label>Extra stock</label>
               <div class="row">${[0, 1, 2, 3].map(m => `<button class="btn ghost po-small ${S.extraMonths === m ? 'po-on' : ''}" data-extra="${m}">${m ? '+' + m + ' mo' : 'None'}</button>`).join('')}</div>
               <div class="hint">e.g. while you're filling a container.</div></div>
@@ -7622,9 +7773,10 @@
               <div class="hint">${S.alert ? (S.alert.needs_po ? `<b style="color:var(--err)">Needs a PO now:</b> ${esc(S.alert.reason)}` : (S.alert.snoozed_until && S.alert.snoozed_until >= todayStr() ? `Snoozed until ${fmtD(S.alert.snoozed_until)}.` : 'Not triggered yet.')) : 'No alert data yet.'}. A PO is also flagged if one line is ${settings.trigger_overdue_days || 14}+ days past its order-by date.</div></div>
           </div>
         </div>
+        <div id="poTabs"></div>
         <div class="po-totals" id="poTotals"></div>
         <div class="po-toolbar">
-          <div class="po-seg">${Object.entries(showSel).map(([k, l]) => `<button data-show="${k}" class="${S.show === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+          
           <input class="po-search" id="poLineSearch" placeholder="Search code or description" value="${esc(S.search)}">
           <button class="btn ghost po-small" id="poClear">Clear my changes</button>
         </div>
@@ -7632,15 +7784,16 @@
 
       content.querySelectorAll('[data-lead]').forEach(b => b.onclick = () => { const v = Number(b.dataset.lead); S.lead = S.lead === v ? null : v; drawSupplier() })
       $('poLead').onchange = e => { const v = parseInt(e.target.value, 10); S.lead = isNaN(v) ? null : v; drawSupplier() }
-      $('poSaveLead').onclick = async e => { e.preventDefault(); await saveLead() }
+      if ($('poSaveLead')) $('poSaveLead').onclick = async e => { e.preventDefault(); await saveLead() }
+      if ($('poSaveParams')) $('poSaveParams').onclick = saveParams
+      if ($('poResetParams')) $('poResetParams').onclick = resetParams
       $('poCover').onchange = e => { if (e.target.value === 'auto') S.coverManual = false; else { S.coverManual = true; S.coverDays = Number(e.target.value) } drawSupplier() }
       content.querySelectorAll('[data-extra]').forEach(b => b.onclick = () => { S.extraMonths = Number(b.dataset.extra); drawSupplier() })
       content.querySelectorAll('[data-z]').forEach(b => b.onclick = () => { S.z = Number(b.dataset.z); drawSupplier() })
       $('poAdj').onchange = e => { S.adjust = Number(e.target.value) || 0; drawSupplier() }
       $('poMax').onchange = e => { S.maxMonths = Math.max(0, Number(e.target.value) || 0); drawSupplier() }
       $('poTarget').onchange = e => { S.target = Number(e.target.value) || 0; if (S.fill) drawSupplier() }
-      $('poFill').onclick = () => { S.target = Number($('poTarget').value) || 0; S.fill = !S.fill && S.target > 0; if (S.fill && (S.show === 'order' || S.show === 'topup')) S.show = 'selling'; drawSupplier() }
-      content.querySelectorAll('[data-show]').forEach(b => b.onclick = () => { S.show = b.dataset.show; drawSupplier() })
+      $('poFill').onclick = () => { S.target = Number($('poTarget').value) || 0; S.fill = !S.fill && S.target > 0; drawSupplier() }
       const ls = $('poLineSearch'); ls.oninput = () => { S.search = ls.value.trim(); drawLines() }
       $('poClear').onclick = () => { S.locked = {}; drawSupplier() }
       $('poAlSave').onclick = saveAlertRule
@@ -7654,6 +7807,7 @@
       return S.items.filter(it => {
         const qty = qtyOf(it)
         if (q && !(`${it.stock_code} ${it.description} ${it.supplier_code}`.toLowerCase().includes(q))) return false
+        if (isSplit() && !q && tabOf(it) !== S.ordTab && !S.stay[it.stock_code]) return false   // searching shows both orders
         if (S.show === 'order') return it._status === 'order' || (qty > 0 && it.stock_code in S.locked)
         if (S.show === 'topup') return it._status === 'order' || it._status === 'topup' || qty > 0
         if (S.show === 'selling') return it._level > 0 || qty > 0
@@ -7697,30 +7851,32 @@
             <td class="num">${num(it.on_sales_order) || ''}</td><td class="num">${num(it.last12)}</td><td class="num">${num(next3)}</td>
             <td class="num">${monthsNow == null ? '' : num(monthsNow, 1)}</td><td class="num">${ob}</td>
             <td class="num po-dim">${it._moq > 1 ? 'MOQ ' + it._moq : ''}${it._pack > 1 ? ` /${it._pack}` : ''}</td>
+            ${isSplit() ? `<td class="num"><input type="checkbox" class="po-sea" data-sea="${esc(it.stock_code)}" ${isSea(it) ? 'checked' : ''} title="Tick if this line goes by sea"></td>` : ''}
             <td class="num"><input class="po-qty ${locked ? 'locked' : ''}" data-code="${esc(it.stock_code)}" type="number" min="0" step="${it._pack}" value="${qty || ''}" placeholder="0"></td>
             <td class="num">${qty ? money(qty * cost(it)) : ''}</td>
             <td class="po-why">${why(it)}</td></tr>`
       }
       if (S.sortKey) {   // flat, sorted by the chosen column
         const rows = vis.slice().sort(sortCmp(S.sortKey, S.sortDir))
-        html += `<tr class="po-group"><td colspan="16">Sorted by ${esc(S.sortLabel || S.sortKey)} ${S.sortDir > 0 ? 'A to Z / low to high' : 'Z to A / high to low'} (${rows.length}). Click the heading again to reverse it, and once more to go back to the groups.</td></tr>`
+        html += `<tr class="po-group"><td colspan="${isSplit() ? 17 : 16}">Sorted by ${esc(S.sortLabel || S.sortKey)} ${S.sortDir > 0 ? 'A to Z / low to high' : 'Z to A / high to low'} (${rows.length}). Click the heading again to reverse it, and once more to go back to the groups.</td></tr>`
         for (const it of rows) { if (shown++ >= LIMIT) break; html += rowHtml(it) }
       } else for (const [g, label] of groups) {
-        const rows = vis.filter(it => it._status === g).sort((a, b) => a._dts - b._dts || b._level - a._level)
+        const stG = it => (S.stay[it.stock_code] || {}).status ?? it._status, stD = it => (S.stay[it.stock_code] || {}).dts ?? it._dts, stL = it => (S.stay[it.stock_code] || {}).level ?? it._level
+        const rows = vis.filter(it => stG(it) === g).sort((a, b) => stD(a) - stD(b) || stL(b) - stL(a))
         if (!rows.length) continue
-        html += `<tr class="po-group"><td colspan="16">${label} (${rows.length})</td></tr>`
+        html += `<tr class="po-group"><td colspan="${isSplit() ? 17 : 16}">${label} (${rows.length})</td></tr>`
         for (const it of rows) {
           if (shown++ >= LIMIT) break
           html += rowHtml(it)
         }
       }
-      if (shown > LIMIT) html += `<tr><td colspan="16" class="muted" style="text-align:center;padding:14px">Showing the first ${LIMIT} lines. Search to find others.</td></tr>`
+      if (shown > LIMIT) html += `<tr><td colspan="${isSplit() ? 17 : 16}" class="muted" style="text-align:center;padding:14px">Showing the first ${LIMIT} lines. Search to find others.</td></tr>`
       const exr = extraReqs()
       const exHtml = exr.length ? `<div class="po-sub" style="margin:14px 10px 4px">Requested parts not in this supplier's list (${exr.length})</div><table class="grid"><thead><tr><th>Code</th><th>Description</th><th class="num">Qty</th><th>Requested by</th></tr></thead><tbody>${exr.map(r => `<tr><td><b>${esc(r.stock_code)}</b></td><td>${esc(r.description)}</td><td class="num">${num(r.qty)}</td><td class="po-dim">${esc(r.requested_by)}</td></tr>`).join('')}</tbody></table>` : ''
       $('poLines').innerHTML = exHtml + `<table class="grid"><thead><tr>${th('code', 'Code')}${th('desc', 'Description')}${th('supp', 'Supp. code')}${th('stock', 'Stock', 'num')}${th('onpo', 'On PO', 'num')}${th('rcvd', 'Rcvd, not costed', 'num', 'Received on a PO but not costed yet, so not in Stock. Counted in the forecast.')}${th('total', 'Free stock', 'num', 'Stock, plus what is on POs and received but not yet costed, less what is on sales orders: the same as Free stock in MYOB.')}
         ${th('onso', 'On SO', 'num')}${th('sold', 'Sold 12m', 'num')}${th('next3', 'Next 3m', 'num')}${th('cover', 'Months cover', 'num')}${th('orderby', 'Order by', 'num')}
-        ${th('moq', 'MOQ/pack', 'num')}${th('qty', 'Order qty', 'num')}${th('value', 'Value', 'num')}<th>Why</th></tr></thead>
-        <tbody>${html || `<tr><td colspan="16" class="muted" style="text-align:center;padding:30px">No lines to show. Try "Everything selling".</td></tr>`}</tbody></table>`
+        ${th('moq', 'MOQ/pack', 'num')}${isSplit() ? '<th class="num" title="Tick the lines that go by sea. Everything else goes by air.">Sea</th>' : ''}${th('qty', 'Order qty', 'num')}${th('value', 'Value', 'num')}<th>Why</th></tr></thead>
+        <tbody>${html || `<tr><td colspan="${isSplit() ? 17 : 16}" class="muted" style="text-align:center;padding:30px">No lines to show. Try a different search.</td></tr>`}</tbody></table>`
       $('poLines').querySelectorAll('th[data-sort]').forEach(h => h.onclick = () => {
         const k = h.dataset.sort
         if (S.sortKey !== k) { S.sortKey = k; S.sortDir = 1; S.sortLabel = h.textContent.replace(/[▲▼]/g, '').trim() }
@@ -7729,6 +7885,7 @@
         drawLines()
       })
       $('poLines').querySelectorAll('td[data-hist]').forEach(td => { td.onmouseenter = () => showTip(td.dataset.hist, td); td.onmouseleave = hideTip })
+      $('poLines').querySelectorAll('input.po-sea').forEach(cb => cb.onchange = () => setSea(cb.dataset.sea, cb.checked))
       $('poLines').querySelectorAll('input.po-qty').forEach(inp => inp.onchange = () => {
         const v = inp.value === '' ? 0 : Math.max(0, Math.round(Number(inp.value)))
         S.locked[inp.dataset.code] = v
@@ -7782,14 +7939,50 @@
     }
     function drawTotals() {
       const cur = S.sup.currency || ''
-      const lines = S.items.filter(it => qtyOf(it) > 0), ex = extraReqs()
+      drawTabs()
+      const inTab = it => !isSplit() || tabOf(it) === S.ordTab
+      const lines = S.items.filter(it => qtyOf(it) > 0 && inTab(it)), ex = !isSplit() || S.ordTab === 'air' ? extraReqs() : []
       const units = lines.reduce((t, it) => t + qtyOf(it), 0) + ex.reduce((t, r) => t + Number(r.qty), 0), value = lines.reduce((t, it) => t + qtyOf(it) * cost(it), 0)
       const pct = S.target > 0 ? Math.min(100, value / S.target * 100) : null
-      const zeroed = S.items.filter(it => it._status === 'order' && qtyOf(it) === 0).length
+      const zeroed = S.items.filter(it => it._status === 'order' && qtyOf(it) === 0 && inTab(it)).length
       $('poTotals').innerHTML = `<div>Lines <b>${num(lines.length + ex.length)}</b></div><div>Units <b>${num(units)}</b></div>
         <div>Order value <b>${money(value, cur)}</b></div>
         ${pct != null ? `<div>Target ${money(S.target, cur)} <div class="po-gauge"><div style="width:${pct}%"></div></div></div>` : ''}
         <div class="grow"></div>${zeroed ? `<div style="color:#FFC56B;font-weight:600">${zeroed} line${zeroed > 1 ? 's' : ''} below reorder point set to 0</div>` : ''}`
+    }
+    async function saveParams() {
+      const row = { accno: paramKey(), lead_days: S.lead, cover_days: S.coverManual ? S.coverDays : null, extra_months: S.extraMonths, z: S.z, adjust_pct: S.adjust, max_months: S.maxMonths,
+        updated_by: me.name, updated_at: new Date().toISOString() }
+      const { error } = await supabase.from('pur_supplier_params').upsert(row, { onConflict: 'accno' })
+      if (error) return note('Not saved: ' + error.message + (S.paramsMissing ? ' (run purchasing_params.sql in Supabase first)' : ''))
+      S.params = row; S.paramsMissing = false; drawSupplier(); note(`Saved. ${S.sup.name} will open with these settings from now on.`, true)
+    }
+    async function resetParams() {
+      if (!confirm(`Go back to MYOB's settings for ${S.sup.name}?`)) return
+      const { error } = await supabase.from('pur_supplier_params').delete().eq('accno', paramKey())
+      if (error) return note('Not done: ' + error.message)
+      S.params = null; S.lead = null; S.coverManual = isSplit() && S.ordTab === 'air'; S.coverDays = settings.review_days || 30; S.extraMonths = 0; S.z = Number(settings.service_z) || 1.28; S.adjust = 0; S.maxMonths = 12
+      drawSupplier(); note('Back to MYOB settings.', true)
+    }
+    function drawTabs() {
+      const el = $('poTabs'); if (!el) return
+      if (!isSplit()) { el.innerHTML = ''; return }
+      const n = t => S.items.filter(it => tabOf(it) === t && qtyOf(it) > 0).length + (t === 'air' ? extraReqs().length : 0)
+      const air = S.ordTab === 'air'
+      el.innerHTML = `<div class="notice ok" style="margin:4px 0 10px">${air ? '<b>Air order.</b> Every line is on it unless you tick <b>Sea</b>. Special requests go on this order.' : '<b>Sea order.</b> These are the lines ticked Sea. Untick one to move it back to the Air order.'}
+        <a href="#/ordering/${S.accno}${air ? '' : '/air'}" style="margin-left:10px;font-weight:700">Go to the ${air ? 'Sea' : 'Air'} order (${n(air ? 'sea' : 'air')} lines to order) →</a></div>
+        ${S.seaMissing ? '<div class="notice warn">Sea ticks will not be remembered until <b>purchasing_air_sea.sql</b> is run once in Supabase.</div>' : ''}`
+    }
+    async function setSea(code, on) {
+      const it0 = S.items.find(i => i.stock_code === code)
+      if (it0) S.stay[code] = { status: it0._status, dts: it0._dts, level: it0._level }   // the line stays where it was until you leave this tab
+      const box = $('poLines'), y = box.scrollTop, ys = content.scrollTop
+      if (on) S.sea.add(code); else S.sea.delete(code)
+      recalc(); drawLines(); drawTotals()   // only the lines are redrawn, so the list keeps its place
+      box.scrollTop = y; content.scrollTop = ys
+      const { error } = on ? await supabase.from('pur_item_sea').upsert({ stock_code: code, set_by: me.name, set_at: new Date().toISOString() }, { onConflict: 'stock_code' })
+        : await supabase.from('pur_item_sea').delete().eq('stock_code', code)
+      if (error) { S.seaMissing = true; drawTabs(); note('The Sea tick is only for this visit (not saved): ' + error.message) }
     }
     async function saveLead() {
       const v = parseInt($('poLead').value, 10)
@@ -7807,13 +8000,13 @@
       content.prepend(d); setTimeout(() => d.remove(), 6000)
     }
     function orderLines() {
-      const out = S.items.filter(it => qtyOf(it) > 0).map(it => ({ code: it.stock_code, sup: it.supplier_code, desc: it.description, qty: qtyOf(it), cost: cost(it), reason: why(it).replace(/<[^>]+>/g, '') }))
-      for (const r of extraReqs()) out.push({ code: r.stock_code, sup: r.supplier_code, desc: r.description, qty: Number(r.qty), cost: 0, reason: `Requested by ${r.requested_by || 'staff'}${r.email_subject ? ': ' + r.email_subject : ''}` })
+      const out = S.items.filter(it => qtyOf(it) > 0 && (!isSplit() || tabOf(it) === S.ordTab)).map(it => ({ code: it.stock_code, sup: it.supplier_code, desc: it.description, qty: qtyOf(it), cost: cost(it), reason: why(it).replace(/<[^>]+>/g, '') }))
+      for (const r of (!isSplit() || S.ordTab === 'air' ? extraReqs() : [])) out.push({ code: r.stock_code, sup: r.supplier_code, desc: r.description, qty: Number(r.qty), cost: 0, reason: `Requested by ${r.requested_by || 'staff'}${r.email_subject ? ': ' + r.email_subject : ''}` })
       return out
     }
     const orderText = () => {
       const ls = orderLines(), cur = S.sup.currency || ''
-      return `Purchase order request - Cama Products Ltd\r\nSupplier: ${S.sup.name}\r\nDate: ${fmtD(todayStr())}\r\n\r\n` +
+      return `Purchase order request - Cama Products Ltd\r\nSupplier: ${S.sup.name}${isSplit() ? (S.ordTab === 'sea' ? ' (SEA freight)' : ' (AIR freight)') : ''}\r\nDate: ${fmtD(todayStr())}\r\n\r\n` +
         ls.map(l => `${l.sup || l.code}\\t${l.qty}\\t${l.desc}`).join('\r\n') + `\r\n\r\n${ls.length} lines, ${ls.reduce((t, l) => t + l.qty, 0)} units${cur ? '' : ''}`
     }
     async function copyOrderText() {
@@ -8029,9 +8222,11 @@
         .concat(ls.map(l => [l.code, l.desc, l.qty].map(q).join(','))).join('\r\n')
       const a = document.createElement('a')
       a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' }))
-      a.download = `PO_${S.sup.name.replace(/[^\w]+/g, '_')}_${todayStr()}.csv`
+      a.download = `PO_${S.sup.name.replace(/[^\w]+/g, '_')}${isSplit() ? '_' + (S.ordTab === 'sea' ? 'Sea' : 'Air') : ''}_${todayStr()}.csv`
       a.click()
-      markSupplierOrdered()
+      const left = isSplit() ? S.items.filter(it => tabOf(it) !== S.ordTab && qtyOf(it) > 0).length : 0
+      if (left) note(`Exported the ${S.ordTab === 'sea' ? 'Sea' : 'Air'} order. The ${S.ordTab === 'sea' ? 'Air' : 'Sea'} order still has ${left} line${left > 1 ? 's' : ''}, so ${S.sup.name} stays on the Ordering list.`, true)
+      else markSupplierOrdered()
     }
 
     return { showList, showSupplier }
