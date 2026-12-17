@@ -7659,7 +7659,7 @@
         const dts = daysCover(fc, t, pos - safety)
         const status = (level <= 0 && pos >= 0) ? 'none' : dts - L <= 0 ? 'order' : dts - L <= after ? 'topup' : 'ok'
         const need = demand(fc, t, L + after) + safety - pos
-        const moq = Math.max(1, Number(it.moq) || 1), pack = Math.max(1, Number(it.pack) || 1)
+        const moq = Math.max(1, Math.ceil(Number(it.moq) - 1e-9) || 1), pack = Math.max(1, Math.ceil(Number(it.pack) - 1e-9) || 1)   // parts are ordered whole: a MOQ or pack of 3.62 in MYOB means 4
         let q = 0
         if (status === 'order' || status === 'topup') q = Math.max(moq, pack, Math.ceil(Math.max(need, 0) / pack) * pack)
         if (q > 0 && level > 0 && S.maxMonths > 0) {   // don't let one line end up with more than maxMonths (unless the MOQ forces it)
@@ -7824,7 +7824,7 @@
       total: it => freeStock(it), onso: it => Number(it.on_sales_order) || 0,
       sold: it => Number(it.last12), next3: it => it._fc.slice(0, 3).reduce((a, b) => a + b, 0),
       cover: it => it._level > 0 ? Number(it.position) / it._level : null, orderby: it => it._status === 'none' ? null : it._orderBy,
-      moq: it => it._moq, qty: it => qtyOf(it), value: it => qtyOf(it) * cost(it),
+      moq: it => (it._moq > 1 || it._pack > 1) ? it._moq * 1000 + it._pack : null, qty: it => qtyOf(it), value: it => qtyOf(it) * cost(it),
     }
     const sortCmp = (key, dir) => (a, b) => {
       const x = SORTS[key](a), y = SORTS[key](b), nx = x == null || x === '', ny = y == null || y === ''
@@ -7879,8 +7879,9 @@
         <tbody>${html || `<tr><td colspan="${isSplit() ? 17 : 16}" class="muted" style="text-align:center;padding:30px">No lines to show. Try a different search.</td></tr>`}</tbody></table>`
       $('poLines').querySelectorAll('th[data-sort]').forEach(h => h.onclick = () => {
         const k = h.dataset.sort
-        if (S.sortKey !== k) { S.sortKey = k; S.sortDir = 1; S.sortLabel = h.textContent.replace(/[▲▼]/g, '').trim() }
-        else if (S.sortDir > 0) S.sortDir = -1
+        const first = k === 'moq' ? -1 : 1   // MOQ / pack: lines that have one come first
+        if (S.sortKey !== k) { S.sortKey = k; S.sortDir = first; S.sortLabel = h.textContent.replace(/[▲▼]/g, '').trim() }
+        else if (S.sortDir === first) S.sortDir = -first
         else { S.sortKey = null; S.sortDir = 1 }
         drawLines()
       })
