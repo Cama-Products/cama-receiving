@@ -7351,14 +7351,20 @@
       setTop('Ordering', syncText + ' · working out the order figures…')
       drawList()
       refreshOrderBadge(true)
-      listStats().then(() => { if (run === listRun && location.hash === '#/ordering') { setTop('Ordering', syncText); drawList() } })
+      listStats().then(() => {
+        if (run !== listRun || location.hash !== '#/ordering') return
+        setTop('Ordering', syncText); drawList()
+        // the number beside Ordering in the menu counts only suppliers that really have something at risk (plus new emailed requests)
+        const n = suppliers.filter(s => { const al = alerts[s.accno], st = splitStats[s.accno]; if (!al || !al.needs_po) return false; return !st || Object.values(st).reduce((t, x) => t + (x.lines_at_risk || 0), 0) > 0 }).length
+        orderBadge = n + inbox.length; const el = document.querySelector('.nav-item[href="#/ordering"]'); if (el) el.innerHTML = orderBadgeHtml()
+      })
     }
     let trigNotes = {}, splitStats = {}, alertsErr = ''
     const isSnoozed = s => { const al = alerts[s.accno]; return !!(al && al.snoozed_until && al.snoozed_until >= todayStr()) }
     function urgency(s) {
       const al = alerts[s.accno]
       if (!alertsMissing && al) {
-        if (al.needs_po) return { cls: 'red', label: 'Needs a PO', rank: 0, why: al.reason }
+        if (al.needs_po && Number(s.lines_at_risk) !== 0) return { cls: 'red', label: 'Needs a PO', rank: 0, why: al.reason }   // nothing at risk: it is not flagged
         if (al.snoozed_until && al.snoozed_until >= todayStr()) {
           const tn = trigNotes[s.accno], od = tn && tn.note ? (tn.note.match(/^Ordered (\d{4}-\d{2}-\d{2})/) || [])[1] : ''
           return od ? { cls: 'green', label: `Ordered ${fmtD(od)}`, rank: 3, why: `Held off until ${fmtD(addDays(al.snoozed_until, 1))}` } : { cls: 'green', label: `Snoozed to ${fmtD(al.snoozed_until)}`, rank: 3 }
@@ -7400,7 +7406,7 @@
               const st = splitStats[s.accno] && splitStats[s.accno].all
               if (!st) return [s]
               const r = { ...s, ...st, bo: undefined }
-              if (st.lines_order + st.lines_topup + st.lines_at_risk === 0 && s.u.rank <= 2) r.u = { cls: 'green', label: 'OK', rank: 3 }
+              r.u = st.lines_order + st.lines_topup + st.lines_at_risk === 0 && s.u.rank <= 2 ? { cls: 'green', label: 'OK', rank: 3 } : urgency(r)
               return [r]
             }
             return ['sea', 'air'].map(v => {
