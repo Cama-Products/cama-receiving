@@ -3511,10 +3511,14 @@
     if (!me || !me.is_manager || (!force && Date.now() - orderBadgeAt < 120000)) return
     orderBadgeAt = Date.now()
     try {
-      const [a, e] = await Promise.all([
-        supabase.from('pur_supplier_alerts').select('accno', { count: 'exact', head: true }).eq('needs_po', true),
-        supabase.from('pur_requests').select('id', { count: 'exact', head: true }).eq('status', 'new')])
-      orderBadge = (a.count || 0) + (e.count || 0)
+      const [a, e, risk] = await Promise.all([
+        supabase.from('pur_supplier_alerts').select('accno').eq('needs_po', true),
+        supabase.from('pur_requests').select('id', { count: 'exact', head: true }).eq('status', 'new'),
+        Ordering.riskMap().catch(() => null)])
+      if (a.error) return
+      // only suppliers that really have a part at risk count (the worked-out list figures); until they are known the number is left alone
+      if (!risk) return
+      orderBadge = (a.data || []).filter(r => !(risk[r.accno] === 0)).length + (e.count || 0)
       const el = document.querySelector('.nav-item[href="#/ordering"]')
       if (el) el.innerHTML = orderBadgeHtml()
     } catch {}
@@ -7241,11 +7245,11 @@
       return out.flat()
     }
     // Works out the list's numbers from each supplier's lines (slow, so it runs after the list has been shown)
-    async function listStats() {
+    async function listStats(suppliers, alertsIn) {
         // The numbers on this list are worked out here from each supplier's lines, with the same stocking rule the supplier page uses
         // (not stocked: under 2 units sold in 12 months, only one customer, or a one-off), so they agree with what the page tells you to order.
         // Suppliers with an air option are listed twice (Sea and Air) and their lines are split by the Sea ticks.
-        splitStats = {}
+        let splitStats = {}
         try {
           const sp = suppliers.filter(s => s.air_days), spAcc = new Set(sp.map(s => s.accno))
           const lowBuyers = {}, spent = new Set(), adjOf = {}, reqOf = {}, par = {}
@@ -7322,14 +7326,14 @@
             splitStats[s.accno] = st
           }
         } catch (e) { console.warn('list numbers worked out by the database instead', e); splitStats = {} }
+        return splitStats
     }
-    let listRun = 0
-    async function showList() {
-      renderSidebar('ordering')
-      setTop('Ordering', 'Loading…')
-      content.innerHTML = `<div class="empty-state">Loading suppliers…</div>`
-      const run = ++listRun
-      try {
+    let listRun = 0, listCache = null, listLoading = null
+    const LIST_KEY = 'ordering_list_cache_v1'
+    // Everything the list shows is fetched and worked out together, kept in memory and in the browser, so the next visit shows it instantly.
+    function loadListData() {
+      if (listLoading) return listLoading
+      listLoading = (async () => {
         await loadSettings()
         const [u, who, a, m, tr] = await Promise.all([supabase.from('pur_supplier_urgency').select('*'),
           supabase.from('pur_suppliers').select('accno, staff_name, last_order_date, months_to_order'),   // staff_name: nothing is shown until purchasing_staff.sql has been run and the sync has sent it
@@ -7337,27 +7341,48 @@
           supabase.from('pur_requests').select('*').eq('status', 'new').order('received_at', { ascending: false }),
           supabase.from('pur_supplier_trigger').select('accno,note,snoozed_until')])
         if (u.error) throw u.error
-        suppliers = u.data
+        const sups = u.data
         const by = {}, lastBy = {}, mtoBy = {}; (who.data || []).forEach(r => { by[r.accno] = r.staff_name || ''; lastBy[r.accno] = r.last_order_date || ''; mtoBy[r.accno] = Number(r.months_to_order) || 0 })
-        suppliers.forEach(s => { s.staff_name = by[s.accno] || ''; s.last_order = lastBy[s.accno] || ''; s.mto = mtoBy[s.accno] || 0 })
-        staffNames = [...new Set(suppliers.map(s => s.staff_name).filter(Boolean))].sort((p, q) => p.localeCompare(q))
-        alertsMissing = !!a.error; alertsErr = a.error ? (a.error.message || String(a.error)) : ''; alerts = {}; (a.data || []).forEach(r => { alerts[r.accno] = r })
-        trigNotes = {}; (tr.data || []).forEach(r => { trigNotes[r.accno] = r })
-        inbox = m.error ? [] : (m.data || [])
-        splitStats = {}
-      } catch (e) {
-        content.innerHTML = `<div class="notice err">Couldn't load suppliers: ${esc(e.message)}</div>`; return
+        sups.forEach(s => { s.staff_name = by[s.accno] || ''; s.last_order = lastBy[s.accno] || ''; s.mto = mtoBy[s.accno] || 0 })
+        const al = {}; (a.data || []).forEach(r => { al[r.accno] = r })
+        const tn = {}; (tr.data || []).forEach(r => { tn[r.accno] = r })
+        const stats = await listStats(sups)
+        const d = { at: Date.now(), suppliers: sups, alerts: al, trigNotes: tn, inbox: m.error ? [] : (m.data || []), splitStats: stats,
+          staffNames: [...new Set(sups.map(s => s.staff_name).filter(Boolean))].sort((p, q) => p.localeCompare(q)), alertsMissing: !!a.error, alertsErr: a.error ? (a.error.message || String(a.error)) : '' }
+        listCache = d; lblStore.set(LIST_KEY, d)
+        return d
+      })().finally(() => { listLoading = null })
+      return listLoading
+    }
+    function applyList(d) { suppliers = d.suppliers; alerts = d.alerts; trigNotes = d.trigNotes; inbox = d.inbox; splitStats = d.splitStats; staffNames = d.staffNames; alertsMissing = d.alertsMissing; alertsErr = d.alertsErr }
+    const riskTotal = st => st ? Object.values(st).reduce((t, x) => t + (x.lines_at_risk || 0), 0) : null
+    const invalidateList = () => { if (!listCache) listCache = lblStore.get(LIST_KEY); if (listCache) listCache.dirty = true }   // something was changed on a supplier page: work the list out again next time
+    // For the number beside Ordering in the menu: how many at-risk lines each supplier has (null until the list has been worked out once)
+    async function riskMap(maxAgeMin = 30) {
+      if (!listCache) listCache = lblStore.get(LIST_KEY)
+      if (!listCache || Date.now() - listCache.at > maxAgeMin * 60000) { try { await loadListData() } catch (e) { if (!listCache) return null } }
+      const m = {}; for (const s of listCache.suppliers) m[s.accno] = riskTotal(listCache.splitStats[s.accno]); return m
+    }
+    async function showList() {
+      renderSidebar('ordering')
+      const run = ++listRun
+      await loadSettings().catch(() => {})
+      if (!listCache) listCache = lblStore.get(LIST_KEY)
+      const show = () => { applyList(listCache); setTop('Ordering', syncText); drawList() }
+      if (listCache && listCache.suppliers) show()   // shown straight away from the last time; refreshed quietly below
+      else { setTop('Ordering', 'Loading…'); content.innerHTML = `<div class="empty-state">Loading suppliers and working out the order figures… this takes a few seconds the first time.</div>` }
+      if (!listCache || listCache.dirty || Date.now() - listCache.at > 5 * 60000) {
+        const before = listCache ? JSON.stringify([listCache.suppliers, listCache.alerts, listCache.splitStats, listCache.inbox]) : ''
+        try {
+          const d = await loadListData()
+          if (run !== listRun || location.hash !== '#/ordering') return
+          if (JSON.stringify([d.suppliers, d.alerts, d.splitStats, d.inbox]) !== before) show()   // only redrawn when something actually changed
+        } catch (e) {
+          if (!listCache) content.innerHTML = `<div class="notice err">Couldn't load suppliers: ${esc(e.message)}</div>`
+          return
+        }
       }
-      setTop('Ordering', syncText + ' · working out the order figures…')
-      drawList()
       refreshOrderBadge(true)
-      listStats().then(() => {
-        if (run !== listRun || location.hash !== '#/ordering') return
-        setTop('Ordering', syncText); drawList()
-        // the number beside Ordering in the menu counts only suppliers that really have something at risk (plus new emailed requests)
-        const n = suppliers.filter(s => { const al = alerts[s.accno], st = splitStats[s.accno]; if (!al || !al.needs_po) return false; return !st || Object.values(st).reduce((t, x) => t + (x.lines_at_risk || 0), 0) > 0 }).length
-        orderBadge = n + inbox.length; const el = document.querySelector('.nav-item[href="#/ordering"]'); if (el) el.innerHTML = orderBadgeHtml()
-      })
     }
     let trigNotes = {}, splitStats = {}, alertsErr = ''
     const isSnoozed = s => { const al = alerts[s.accno]; return !!(al && al.snoozed_until && al.snoozed_until >= todayStr()) }
@@ -7542,6 +7567,7 @@
     // ---------------------------------------------------------- one supplier
     let S = null
     async function showSupplier(accno, variant = '') {
+      invalidateList()
       renderSidebar('ordering')
       setTop('Ordering', 'Loading forecast…')
       content.innerHTML = `<div class="empty-state">Loading forecast…</div>`
@@ -8321,7 +8347,7 @@
       else markSupplierOrdered()
     }
 
-    return { showList, showSupplier }
+    return { showList, showSupplier, riskMap, invalidateList }
   })()
 
 
