@@ -7231,40 +7231,42 @@
     let staffNames = []
     const staffColour = n => STAFF_COLOURS[Math.max(0, staffNames.indexOf(n)) % STAFF_COLOURS.length]
     const staffPill = n => { if (!n) return '<span class="po-dim">—</span>'; const [bg, fg] = staffColour(n); return `<span class="staff-pill" style="background:${bg};color:${fg}">${esc(n)}</span>` }
-    async function showList() {
-      renderSidebar('ordering')
-      setTop('Ordering', 'Loading…')
-      content.innerHTML = `<div class="empty-state">Loading suppliers…</div>`
-      try {
-        await loadSettings()
-        const { data, error } = await supabase.from('pur_supplier_urgency').select('*')
-        if (error) throw error
-        suppliers = data
-        // who is responsible for each supplier (the salesperson on the supplier in MYOB); nothing is shown until purchasing_staff.sql has been run and the sync has sent it
-        const who = await supabase.from('pur_suppliers').select('accno, staff_name, last_order_date, months_to_order')
-        const by = {}, lastBy = {}, mtoBy = {}; (who.data || []).forEach(r => { by[r.accno] = r.staff_name || ''; lastBy[r.accno] = r.last_order_date || ''; mtoBy[r.accno] = Number(r.months_to_order) || 0 })
-        suppliers.forEach(s => { s.staff_name = by[s.accno] || ''; s.last_order = lastBy[s.accno] || ''; s.mto = mtoBy[s.accno] || 0 })
-        staffNames = [...new Set(suppliers.map(s => s.staff_name).filter(Boolean))].sort((p, q) => p.localeCompare(q))
+    async function fetchParallel(table, cols, orderCols) {   // all the pages of a big table at the same time, instead of one after the other
+      const head = await supabase.from(table).select(cols.split(',')[0], { count: 'exact', head: true })
+      if (head.error || head.count == null) return fetchAll(() => orderCols.reduce((q, c) => q.order(c), supabase.from(table).select(cols)))
+      const pages = Math.max(1, Math.ceil(head.count / 1000)), out = new Array(pages)
+      let next = 0
+      const worker = async () => { while (next < pages) { const k = next++; out[k] = await (async () => { for (let tries = 0; ; tries++) { const { data, error } = await orderCols.reduce((q, c) => q.order(c), supabase.from(table).select(cols)).range(k * 1000, k * 1000 + 999); if (!error) return data; if (tries >= 2) throw error } })() } }
+      await Promise.all(Array.from({ length: Math.min(6, pages) }, worker))
+      return out.flat()
+    }
+    // Works out the list's numbers from each supplier's lines (slow, so it runs after the list has been shown)
+    async function listStats() {
         // The numbers on this list are worked out here from each supplier's lines, with the same stocking rule the supplier page uses
         // (not stocked: under 2 units sold in 12 months, only one customer, or a one-off), so they agree with what the page tells you to order.
         // Suppliers with an air option are listed twice (Sea and Air) and their lines are split by the Sea ticks.
         splitStats = {}
         try {
-          const accs = suppliers.map(s => s.accno)
-          const seaSet = new Set((await fetchAll(() => supabase.from('pur_item_sea').select('stock_code').order('stock_code')).catch(() => [])).map(r => r.stock_code))
-          const par = {}; try { ((await supabase.from('pur_supplier_params').select('*')).data || []).forEach(r => { par[r.accno] = r }) } catch (e) { }   // order settings saved by hand (air orders, or any supplier)
-          const lowBuyers = {}   // parts bought by one customer only (purchasing_buyers.sql): not stocked
-          try { (await fetchAll(() => supabase.from('pur_item_buyers').select('stock_code,units,buyers').order('stock_code'))).forEach(r => { lowBuyers[r.stock_code] = r }) } catch (e) { }
-          const spent = new Set(), adjOf = {}   // spent: a one-off that was nearly all the sales; adjOf: forecast multipliers decided on the spike screen
-          try { (await fetchAll(() => supabase.from('pur_item_adjust').select('stock_code,accno,multiplier,expires_on').order('stock_code'))).forEach(r => { if (r.expires_on && r.expires_on < todayStr()) return; adjOf[r.stock_code] = r; if (r.accno && Number(r.multiplier) <= 0.05) spent.add(r.stock_code) }) } catch (e) { }
-          const rowsP = await fetchAll(() => supabase.from('pur_plan').select('supplier_accno,stock_code,last12,position,level,fc,safety,lead_days,moq,pack,unit_cost,spike_ratio,sold_28d').order('supplier_accno').order('stock_code'))
           const sp = suppliers.filter(s => s.air_days), spAcc = new Set(sp.map(s => s.accno))
-          let chk = []; if (sp.length) { try { chk = await fetchAll(() => supabase.from('pur_item_checks').select('supplier_accno,stock_code,bo_check').in('supplier_accno', sp.map(s => s.accno)).in('bo_check', ['bo_none', 'bo_short']).order('supplier_accno').order('stock_code')) } catch (e) { } }
+          const lowBuyers = {}, spent = new Set(), adjOf = {}, reqOf = {}, par = {}
+          // everything is fetched at the same time (and the part list in several pages at once), so nothing waits on a request ahead of it
+          const [seaRows, buyRows, adjRows, parRows, reqRows, rowsP, chk] = await Promise.all([
+            fetchAll(() => supabase.from('pur_item_sea').select('stock_code').order('stock_code')).catch(() => []),
+            fetchAll(() => supabase.from('pur_item_buyers').select('stock_code,units,buyers').order('stock_code')).catch(() => []),   // parts bought by one customer only (purchasing_buyers.sql): not stocked
+            fetchAll(() => supabase.from('pur_item_adjust').select('stock_code,accno,multiplier,expires_on').order('stock_code')).catch(() => []),   // spike / one-off decisions
+            supabase.from('pur_supplier_params').select('*').then(r => r.data || [], () => []),   // order settings saved by hand
+            supabase.from('pur_requests').select('stock_code,qty').eq('status', 'open').then(r => r.data || [], () => []),   // open special requests are added to the part's quantity
+            fetchParallel('pur_plan', 'supplier_accno,stock_code,last12,position,level,fc,safety,lead_days,moq,pack,unit_cost,spike_ratio,sold_28d', ['supplier_accno', 'stock_code']),
+            sp.length ? fetchAll(() => supabase.from('pur_item_checks').select('supplier_accno,stock_code,bo_check').in('supplier_accno', sp.map(s => s.accno)).in('bo_check', ['bo_none', 'bo_short']).order('supplier_accno').order('stock_code')).catch(() => []) : []])
+          const seaSet = new Set(seaRows.map(r => r.stock_code))
+          buyRows.forEach(r => { lowBuyers[r.stock_code] = r })
+          adjRows.forEach(r => { if (r.expires_on && r.expires_on < todayStr()) return; adjOf[r.stock_code] = r; if (r.accno && Number(r.multiplier) <= 0.05) spent.add(r.stock_code) })   // spent: a one-off that was nearly all the sales
+          parRows.forEach(r => { par[r.accno] = r })
+          reqRows.forEach(r => { if (r.stock_code && Number(r.qty) > 0) reqOf[r.stock_code] = (reqOf[r.stock_code] || 0) + Number(r.qty) })
           const t = todayStr()
           const notStocked = r => { const u = Number(r.last12) || 0; if (u < 2 || spent.has(r.stock_code)) return true; const b = lowBuyers[r.stock_code]; return !!(b && Number(b.buyers) > 0 && Number(b.buyers) < 2 && Number(b.units) >= 0.9 * u) }
           const mk = () => ({ bo: 0, lines_order: 0, lines_topup: 0, lines_at_risk: 0, lines_spiking: 0, value_with_topups: 0, order_by: null, items_selling: 0 })
           const by = {}; rowsP.forEach(r => { (by[r.supplier_accno] = by[r.supplier_accno] || []).push(r) })
-          const reqOf = {}; try { ((await supabase.from('pur_requests').select('stock_code,qty').eq('status', 'open')).data || []).forEach(r => { if (r.stock_code && Number(r.qty) > 0) reqOf[r.stock_code] = (reqOf[r.stock_code] || 0) + Number(r.qty) }) } catch (e) { }   // open special requests are added to the part's order quantity
           const z0 = Number(settings.service_z) || 1.28, rev = settings.review_days || 30
           for (const s of suppliers) {
             const split = spAcc.has(s.accno), airDef = Number(s.air_days) || 0
@@ -7320,17 +7322,36 @@
             splitStats[s.accno] = st
           }
         } catch (e) { console.warn('list numbers worked out by the database instead', e); splitStats = {} }
-        const [a, m] = await Promise.all([supabase.from('pur_supplier_alerts').select('*'),
-          supabase.from('pur_requests').select('*').eq('status', 'new').order('received_at', { ascending: false })])
+    }
+    let listRun = 0
+    async function showList() {
+      renderSidebar('ordering')
+      setTop('Ordering', 'Loading…')
+      content.innerHTML = `<div class="empty-state">Loading suppliers…</div>`
+      const run = ++listRun
+      try {
+        await loadSettings()
+        const [u, who, a, m, tr] = await Promise.all([supabase.from('pur_supplier_urgency').select('*'),
+          supabase.from('pur_suppliers').select('accno, staff_name, last_order_date, months_to_order'),   // staff_name: nothing is shown until purchasing_staff.sql has been run and the sync has sent it
+          supabase.from('pur_supplier_alerts').select('*'),
+          supabase.from('pur_requests').select('*').eq('status', 'new').order('received_at', { ascending: false }),
+          supabase.from('pur_supplier_trigger').select('accno,note,snoozed_until')])
+        if (u.error) throw u.error
+        suppliers = u.data
+        const by = {}, lastBy = {}, mtoBy = {}; (who.data || []).forEach(r => { by[r.accno] = r.staff_name || ''; lastBy[r.accno] = r.last_order_date || ''; mtoBy[r.accno] = Number(r.months_to_order) || 0 })
+        suppliers.forEach(s => { s.staff_name = by[s.accno] || ''; s.last_order = lastBy[s.accno] || ''; s.mto = mtoBy[s.accno] || 0 })
+        staffNames = [...new Set(suppliers.map(s => s.staff_name).filter(Boolean))].sort((p, q) => p.localeCompare(q))
         alertsMissing = !!a.error; alertsErr = a.error ? (a.error.message || String(a.error)) : ''; alerts = {}; (a.data || []).forEach(r => { alerts[r.accno] = r })
-        const tr = await supabase.from('pur_supplier_trigger').select('accno,note,snoozed_until'); trigNotes = {}; (tr.data || []).forEach(r => { trigNotes[r.accno] = r })
+        trigNotes = {}; (tr.data || []).forEach(r => { trigNotes[r.accno] = r })
         inbox = m.error ? [] : (m.data || [])
+        splitStats = {}
       } catch (e) {
         content.innerHTML = `<div class="notice err">Couldn't load suppliers: ${esc(e.message)}</div>`; return
       }
-      setTop('Ordering', syncText)
+      setTop('Ordering', syncText + ' · working out the order figures…')
       drawList()
       refreshOrderBadge(true)
+      listStats().then(() => { if (run === listRun && location.hash === '#/ordering') { setTop('Ordering', syncText); drawList() } })
     }
     let trigNotes = {}, splitStats = {}, alertsErr = ''
     const isSnoozed = s => { const al = alerts[s.accno]; return !!(al && al.snoozed_until && al.snoozed_until >= todayStr()) }
